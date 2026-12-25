@@ -21,7 +21,7 @@ jobs:
             echo "PROJECT=$PWD" >> "$GITHUB_ENV"
             exit 0
           fi
-          zip=$(find . -maxdepth 1 -name '*.zip' | sort -V | tail -1)
+          zip=$(find . -name '*.zip' | sort -V | tail -1)
           [ -n "$zip" ] || { echo "::error::No project zip in the top folder of the repository"; exit 1; }
           echo "Building $zip" | tee -a "$RUNNER_TEMP/build.log"
           unzip -q "$zip" -d "$RUNNER_TEMP/src"

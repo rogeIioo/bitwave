@@ -1,3 +1,6 @@
+# Builds an IPA for Feather. Works from a phone: Actions > Build IPA > Run workflow.
+# The repository can hold either the project itself or just its zip in the top folder; with several
+# zips, the one with the highest number in its name is built.
 name: Build IPA
 
 on:
@@ -21,13 +24,22 @@ jobs:
             echo "PROJECT=$PWD" >> "$GITHUB_ENV"
             exit 0
           fi
-          zip=$(find . -name '*.zip' | sort -V | tail -1)
+          zip=$(find . -name '*.zip' -printf '%f\t%p\n' | sort -V | tail -1 | cut -f2)
           [ -n "$zip" ] || { echo "::error::No project zip in the top folder of the repository"; exit 1; }
           echo "Building $zip" | tee -a "$RUNNER_TEMP/build.log"
           unzip -q "$zip" -d "$RUNNER_TEMP/src"
           ws=$(find "$RUNNER_TEMP/src" -maxdepth 3 -name BitChord.xcworkspace -type d | head -1)
           [ -n "$ws" ] || { echo "::error::BitChord.xcworkspace is not in the zip"; exit 1; }
           echo "PROJECT=$(dirname "$ws")" >> "$GITHUB_ENV"
+
+      # Everything compiled last time, so only what changed is compiled again.
+      - name: Bring back the last build
+        continue-on-error: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.PROJECT }}/.derived-release
+          key: bitwave-build-${{ github.run_id }}
+          restore-keys: bitwave-build-
 
       - name: Build and package
         run: |
@@ -52,6 +64,15 @@ jobs:
             fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # A failed build is kept too: the parts that did compile needn't be done again.
+      - name: Keep this build for next time
+        if: always() && env.PROJECT != ''
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.PROJECT }}/.derived-release
+          key: bitwave-build-${{ github.run_id }}
 
       - name: Upload IPA
         if: success()

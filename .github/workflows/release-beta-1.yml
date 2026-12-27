@@ -1,0 +1,20 @@
+name: Draft Beta 1
+on:
+  push:
+    branches: [release-beta-1]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  draft:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 52029858379 -R "$GITHUB_REPOSITORY" -n Bitwave-IPA -D out
+          ls -l out; unzip -tq out/*.ipa; sha256sum out/*.ipa Bitwave48-Xcode.zip
+          gh release create beta-1 out/*.ipa Bitwave48-Xcode.zip -R "$GITHUB_REPOSITORY" --draft --prerelease \
+            --target f0754046f45aaa4232a5790bbdf9a646c6013153 --title "Bitwave Beta 1" --notes-file RELEASE-NOTES.md

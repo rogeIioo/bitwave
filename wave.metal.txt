@@ -1,0 +1,249 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct WaveOut { float4 position [[position]]; float2 uv; };
+
+vertex WaveOut wave_vertex(uint id [[vertex_id]]) {
+    float2 p = float2(float((id << 1) & 2), float(id & 2));
+    WaveOut out;
+    out.position = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    out.uv = p;
+    return out;
+}
+
+static float3 flow_sample(texture2d<float> tex, sampler smp, float2 uv) {
+    float3 sum = tex.sample(smp, uv).rgb * 0.20;
+    for (int i = 0; i < 8; i++) {
+        float a = float(i) * 0.7853982;
+        float r = (i % 2 == 0) ? 0.035 : 0.0217;
+        sum += tex.sample(smp, uv + float2(cos(a), sin(a)) * r).rgb * 0.10;
+    }
+    return sum;
+}
+
+static float3 disc_spectrum(float x) {
+    // Visible light from violet at 0 to red at 1.
+    float3 y = 1.0 - 14.0 * float3((x - 0.80) * (x - 0.80), (x - 0.50) * (x - 0.50), (x - 0.20) * (x - 0.20));
+    float3 c = max(y, 0.0);
+    c.x += 0.32 * max(1.0 - 70.0 * (x - 0.03) * (x - 0.03), 0.0);
+    return c;
+}
+
+static float disc_line(float r, float at, float width) {
+    float d = (r - at) / width;
+    return exp(-d * d);
+}
+
+// A compact disc from above, `wide` pixels across. print: 0 cover, 1 bare, 2 ink.
+static float4 disc_color(texture2d<float> first, sampler smp, float2 uv, float wide, float spin, float print, float2 lean, float3 inked) {
+    float2 p = (uv - 0.5) * 2.03;
+    float r = length(p);
+    if (r > 1.01) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float px = 2.6 / max(wide, 1.0);
+    float2 outward = p / max(r, 0.001);
+    float2 along = float2(-outward.y, outward.x);
+    float3 view = normalize(float3(-p.x, -p.y, 3.1));
+
+    // Tracks closer together than the eye can see: each lamp comes back as a bright spoke, and to either side
+    // of straight back every colour leaves at an angle of its own.
+    float3 fans = float3(0.0, 0.0, 0.0);
+    float spokes = 0.0;
+    float gloss = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float3 lamp = float3(-1.15, -1.75, 2.1);
+        float power = 1.0;
+        if (i == 1) { lamp = float3(1.75, 0.65, 1.9); power = 0.62; }
+        if (i == 2) { lamp = float3(-0.35, 2.3, 1.7); power = 0.50; }
+        if (i == 3) { lamp = float3(1.0, -2.6, 1.2); power = 0.34; }
+        float3 toward = normalize(float3(lamp.x + lean.x * 1.7 - p.x, lamp.y + lean.y * 1.7 - p.y, lamp.z));
+        float2 bend = float2(toward.x + view.x, toward.y + view.y);
+        float across = dot(outward, bend);
+        float with = dot(along, bend);
+        float narrow = exp(-with * with * 58.0);
+        float broad = exp(-with * with * 11.0);
+        float3 split = float3(0.0, 0.0, 0.0);
+        for (int m = 1; m < 5; m++) {
+            float nm = 1600.0 * abs(across) / float(m);
+            split += disc_spectrum((nm - 395.0) / 300.0) / (0.65 + 0.55 * float(m));
+        }
+        fans += split * (0.72 * narrow + 0.28 * broad) * power;
+        spokes += (0.75 * exp(-with * with * 150.0) + 0.25 * narrow) * power * exp(-across * across * 0.7);
+        gloss += exp(-dot(bend, bend) * 5.5) * power;
+    }
+
+    // The room in it: light above, dark below.
+    float room = 0.5 + 0.5 * sin(dot(p, float2(0.55, -0.95)) * 1.5 + lean.x * 1.8 - lean.y * 1.4);
+    float ring = floor(r * 210.0);
+    float grain = fract(sin(ring * 78.233) * 43758.5453) - 0.5;
+    float3 foil = float3(0.27, 0.275, 0.295) + float3(0.25, 0.25, 0.26) * room + grain * 0.022;
+    foil = foil * (0.80 + 0.35 * spokes) + fans * 0.60 + spokes * 0.40;
+
+    float bare = print > 0.5 && print < 1.5 ? 1.0 : 0.0;
+    float turn = spin;
+    float2 q = float2(p.x * cos(turn) + p.y * sin(turn), -p.x * sin(turn) + p.y * cos(turn));
+    float3 ink = print > 1.5 ? inked : first.sample(smp, q * 0.5 + 0.5).xyz;
+    // Lacquer over the print: it shines, and a little of the foil's colour comes through.
+    // A window across the room, seen in the lacquer.
+    float2 pane = float2(p.x * 0.94 + p.y * 0.34, -p.x * 0.34 + p.y * 0.94) + float2(0.34, 0.50) - lean * 0.55;
+    pane += 0.05 * p * r;
+    float2 frame = abs(pane) - float2(0.25, 0.17);
+    float window = (1.0 - smoothstep(-0.012, 0.020, max(frame.x, frame.y))) * smoothstep(0.004, 0.016, abs(pane.x)) * smoothstep(0.004, 0.016, abs(pane.y));
+    float shine = 0.085 * window + 0.16 * spokes + 0.10 * gloss + 0.05 * room;
+    float3 printed = ink * (0.84 + 0.14 * room) + shine * float3(0.96, 0.98, 1.0) + fans * 0.15;
+    // The tracks under the print catch the light as fine rings.
+    printed *= 1.0 + grain * 0.10 * (0.4 + spokes);
+
+    // Hole, clear plastic, bare foil, print, clear edge.
+    float metalFrom = 0.232, printFrom = bare > 0.5 ? 0.972 : 0.392, printTo = 0.972;
+    float3 clear = float3(0.045, 0.048, 0.055) + 0.05 * room + 0.16 * spokes;
+    float lit = 0.22 + 0.9 * min(spokes, 1.0);
+    clear += lit * 0.75 * disc_line(r, 0.206, 0.0045);
+    clear += lit * 0.42 * disc_line(r, 0.182, 0.007);
+    clear += lit * 0.95 * disc_line(r, 0.134, 0.0035);
+    clear += fans * 0.05;
+    float3 color = mix(clear, foil, smoothstep(metalFrom - px, metalFrom + px, r));
+    // The identification band: a shade darker, with a fine line each side.
+    // Pressed into the metal: the catalogue number and its bar code.
+    float sharp = 1.0 - smoothstep(0.006, 0.020, px);
+    if (sharp > 0.0 && r > 0.284 && r < 0.340) {
+        float turned_ = atan2(q.y, q.x + 0.00001);
+        float bars = step(0.46, fract(sin(floor(turned_ * 74.0) * 12.9898) * 43758.5453)) * step(0.35, turned_) * step(turned_, 1.45) * step(0.292, r) * step(r, 0.326);
+        float2 cell = float2(floor(turned_ * 60.0), floor((r - 0.300) * 230.0));
+        float letters = step(0.42, fract(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453)) * step(0.22, fract(turned_ * 15.0)) * step(-2.7, turned_) * step(turned_, -1.5) * step(0.300, r) * step(r, 0.322);
+        color *= 1.0 - 0.42 * sharp * max(bars, letters);
+    }
+    float band = smoothstep(metalFrom, metalFrom + 0.006, r) * (1.0 - smoothstep(0.268, 0.274, r));
+    color *= 1.0 - 0.20 * band;
+    color = mix(color, printed, smoothstep(printFrom - px, printFrom + px, r) * (1.0 - smoothstep(printTo - px, printTo + px, r)));
+    color *= 1.0 - 0.30 * disc_line(r, printFrom, 0.004) * (1.0 - bare);
+    float rim = smoothstep(printTo - px, printTo + px, r);
+    float3 edge = float3(0.10, 0.105, 0.115) + 0.10 * room + lit * 0.62 * disc_line(r, 0.991, 0.006) + fans * 0.22 + 0.25 * spokes;
+    color = mix(color, edge, rim);
+    // The hub is a little lower than the rest.
+    color *= 1.0 - 0.22 * disc_line(r, 0.216, 0.012);
+
+    float alpha = (1.0 - smoothstep(1.0 - px, 1.0 + px * 0.5, r)) * smoothstep(0.124 - px, 0.124 + px, r);
+    color = 1.0 - exp(-color * 1.55 - color * color * 0.55);
+    return float4(saturate(color) * alpha, alpha);
+}
+// u[0] = width, height, time, mix    u[1] = warp, saturation, dim, mode    u[2] = centre x, y, progress, -    u[3] = brightness, grain
+fragment float4 wave_fragment(WaveOut in [[stage_in]],
+                              texture2d<float> first [[texture(0)]],
+                              texture2d<float> second [[texture(1)]],
+                              constant float4 *u [[buffer(0)]]) {
+    constexpr sampler smp(address::mirrored_repeat, filter::linear);
+    float2 uv = in.uv;
+    float aspect = u[0].y / max(u[0].x, 1.0);
+    float t = u[0].z;
+    float mode = u[1].w;
+    float progress = u[2].z;
+
+    if (mode > 4.5) { return disc_color(first, smp, uv, u[0].x, u[0].z, u[0].w, u[1].xy, u[2].xyz); }
+
+    if (mode < 0.5) {
+        float warp = u[1].x;
+        float2 p = (uv - 0.5) * float2(1.0, min(aspect, 2.2)) * 0.82;
+        float turn = 0.7 * sin(t * 0.11) + length(p) * warp * 0.7;
+        p = float2(p.x * cos(turn) - p.y * sin(turn), p.x * sin(turn) + p.y * cos(turn));
+        // Folded over itself again and again, so the cover turns into slow marbled shapes.
+        for (int i = 1; i < 6; i++) {
+            float n = float(i);
+            float2 q = p;
+            p.x += warp * 0.55 / n * sin(n * 2.1 * q.y + t * 0.34 + n * 1.7);
+            p.y += warp * 0.55 / n * cos(n * 1.8 * q.x - t * 0.29 + n * 2.3);
+        }
+        float2 at = p * 0.72 + 0.5;
+        float3 color = mix(flow_sample(first, smp, at), flow_sample(second, smp, at), u[0].w);
+        float grey = dot(color, float3(0.299, 0.587, 0.114));
+        color = saturate(mix(float3(grey), color, u[1].y));
+        // Deeper darks, so the folds read as folds.
+        color = mix(color, color * color * (3.0 - 2.0 * color), 0.35);
+        grey = dot(color, float3(0.299, 0.587, 0.114));
+        // Bright covers come down further than dark ones, so white text stays readable.
+        color *= (1.0 - u[1].z) * u[3].x / (1.0 + max(grey - 0.42, 0.0) * 1.5);
+        float grain = fract(sin(dot(in.position.xy, float2(12.9898, 78.233))) * 43758.5453);
+        color += (grain - 0.5) * (1.0 + u[3].y * 3.0) / 255.0;
+        return float4(color, 1.0);
+    }
+
+    float2 offset = (uv - u[2].xy) * float2(1.0, aspect);
+    float distance = length(offset);
+    float2 direction = offset / max(distance, 0.0001);
+
+    if (mode < 1.5) {
+        float reach = progress * 3.1;
+        float calm = pow(1.0 - progress, 1.35);
+        float behind = reach - distance;
+        float ring = behind > 0.0 ? exp(-behind * 2.1) : exp(behind * 26.0);
+        float wave = sin(behind * 30.0) * ring * calm;
+        float2 bent = uv - direction * wave * 0.055 / float2(1.0, aspect);
+        float3 before = first.sample(smp, bent).rgb;
+        float3 after = second.sample(smp, bent).rgb;
+        float3 color = mix(before, after, smoothstep(-0.03, 0.10, behind));
+        float slope = cos(behind * 30.0) * ring * calm;
+        color += float3(0.75, 0.92, 1.0) * max(slope, 0.0) * 0.20;
+        color -= max(-slope, 0.0) * 0.10;
+        float alpha = 1.0 - smoothstep(0.86, 1.0, progress);
+        return float4(saturate(color) * alpha, alpha);
+    }
+
+    if (mode > 3.5) {
+        // Every point has its own moment, later the further it is from the finger. Around that moment the
+        // picture is pulled along a slow marbled current, and the new screen fades up inside it.
+        float span = 1.0;
+        float corner = length(max(u[2].xy, 1.0 - u[2].xy) * float2(1.0, aspect));
+        float reach = min(progress / 0.92, 1.0) * (corner + span);
+        float q = clamp((reach - distance) / span, 0.0, 1.0);
+        float force = sin(q * 3.14159265);
+        force *= force;
+        float2 p = offset * 2.3;
+        for (int i = 1; i < 5; i++) {
+            float n = float(i);
+            p += float2(sin(n * 1.7 * p.y + progress * 3.2 + n), cos(n * 1.5 * p.x - progress * 2.7 + n * 2.1)) * 0.42 / n;
+        }
+        float2 current = float2(sin(p.x * 1.9 + p.y), cos(p.y * 1.7 - p.x)) * 0.055;
+        float2 bend = (current - direction * 0.075) * force / float2(1.0, aspect);
+        float mixing = smoothstep(0.22, 0.78, q);
+        float3 color = float3(0.0);
+        // The colours part a little where the pull is strongest.
+        for (int c = 0; c < 3; c++) {
+            float2 at = uv + bend * (1.0 + (float(c) - 1.0) * 0.16);
+            color[c] = mix(first.sample(smp, at)[c], second.sample(smp, at)[c], mixing);
+        }
+        color += force * 0.07 * float3(0.80, 0.90, 1.0) * (0.4 + 0.6 * saturate(p.x * 0.25 + 0.5));
+        float alpha = 1.0 - smoothstep(0.90, 1.0, progress);
+        return float4(saturate(color) * alpha, alpha);
+    }
+
+    if (mode > 2.5) {
+        float envelope = smoothstep(0.0, 0.22, progress) * (1.0 - smoothstep(0.50, 1.0, progress));
+        float2 p = float2(uv.x * 2.2, uv.y * aspect * 1.3 + t * 0.55);
+        for (int i = 1; i < 5; i++) {
+            float n = float(i);
+            p.x += 0.42 / n * sin(n * 1.8 * p.y + t * 0.9 + n);
+            p.y += 0.30 / n * sin(n * 1.5 * p.x - t * 0.7 + n * 2.4);
+        }
+        float body = 0.5 + 0.5 * sin(p.x * 2.6 + p.y * 1.4);
+        float fold = 0.5 + 0.5 * sin(p.x * 4.4 - p.y * 2.2 + 1.7);
+        float smoke = u[1].x;
+        float3 low = mix(float3(0.10, 0.95, 0.66), float3(1.00, 0.52, 0.18), smoke);
+        float3 high = mix(float3(0.56, 0.30, 1.00), float3(0.96, 0.24, 0.42), smoke);
+        float rise = 1.0 - smoothstep(progress * 2.0 - 0.45, progress * 2.0 + 0.25, 1.0 - uv.y);
+        float glow = saturate(pow(body, 1.8) * 0.75 + pow(fold, 3.0) * 0.4) * rise * envelope * 0.85;
+        return float4(mix(low, high, fold) * glow, glow * 0.6);
+    }
+
+    float angle = atan2(offset.y, offset.x);
+    float rays = 0.5 + 0.5 * sin(angle * 9.0 + t * 0.9);
+    rays *= 0.55 + 0.45 * sin(angle * 17.0 - t * 1.3);
+    rays += 0.35 * (0.5 + 0.5 * sin(angle * 31.0 + t * 0.7));
+    float reach = 0.15 + progress * 2.9;
+    float edge = 1.0 - smoothstep(reach * 0.55, reach, distance);
+    float envelope = smoothstep(0.0, 0.10, progress) * (1.0 - smoothstep(0.45, 1.0, progress));
+    float beam = saturate(rays) * edge * envelope * 0.62;
+    float core = exp(-distance * 7.0) * envelope * 0.95;
+    float halo = exp(-abs(distance - reach * 0.62) * 9.0) * envelope * 0.30;
+    float glow = saturate(beam + core + halo);
+    float3 warm = mix(float3(1.0, 0.66, 0.20), float3(1.0, 0.95, 0.74), saturate(core + beam * 0.5));
+    return float4(warm * glow, glow * 0.92);
+}

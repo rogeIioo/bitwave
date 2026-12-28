@@ -1,0 +1,13 @@
+name: Shader check
+on:
+  push:
+    branches: [shader-check]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift check.swift

@@ -1,0 +1,1094 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct LaunchOut { float4 position [[position]]; float2 uv; };
+
+vertex LaunchOut launch_vertex(uint id [[vertex_id]]) {
+    float2 p = float2(float((id << 1) & 2), float(id & 2));
+    LaunchOut out;
+    out.position = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    out.uv = p;
+    return out;
+}
+
+constexpr sampler smp(address::clamp_to_edge, filter::linear, mip_filter::linear);
+
+static float ease(float a, float b, float x) { return smoothstep(a, b, x); }
+static float sq(float x) { return x * x; }
+static float smin2(float a, float b, float k) {
+    float h = max(k - abs(a - b), 0.0) / k;
+    return min(a, b) - h * h * k * 0.25;
+}
+
+// The logo's distance field: 1 unit is the logo's width; negative inside.
+static float mark_at(texture2d<float> mark, float2 q) {
+    float2 held = clamp(q, float2(-0.62), float2(0.62));
+    return mark.sample(smp, held / 1.28 + 0.5, level(0.0)).r + length(q - held);
+}
+static float2 mark_slope(texture2d<float> mark, float2 q) {
+    float e = 0.012;
+    float2 g = float2(mark_at(mark, q + float2(e, 0.0)) - mark_at(mark, q - float2(e, 0.0)),
+                      mark_at(mark, q + float2(0.0, e)) - mark_at(mark, q - float2(0.0, e)));
+    return g / (2.0 * e);
+}
+
+// The same slope read over a wide step, with the field's own mean. A distance field has a crease along
+// the middle of every stroke and halfway between two: light bent by its bare slope jumps there, which
+// drew a line through each piece of glass. Read this way the slope passes through nothing instead.
+static float3 mark_soft(texture2d<float> mark, float2 q, float e) {
+    float a = mark_at(mark, q + float2(e, 0.0)), b = mark_at(mark, q - float2(e, 0.0));
+    float c = mark_at(mark, q + float2(0.0, e)), d = mark_at(mark, q - float2(0.0, e));
+    float f = 0.7071 * e;
+    float g = mark_at(mark, q + float2(f, f)), h = mark_at(mark, q - float2(f, f));
+    float i = mark_at(mark, q + float2(f, -f)), j = mark_at(mark, q + float2(-f, f));
+    float2 slope = (float2(a - b, c - d) + 0.7071 * float2(g - h + i - j, g - h - i + j)) / (4.0 * e);
+    return float3(slope, (a + b + c + d + g + h + i + j) * 0.125);
+}
+
+// Blue above, red to the right, gold below, violet to the left, run together.
+static float3 four_inks(float2 q, float4 own) {
+    float a = 1.0 / (0.02 + dot(q - float2(-0.10, -0.34), q - float2(-0.10, -0.34)));
+    float b = 1.0 / (0.02 + dot(q - float2(0.40, -0.04), q - float2(0.40, -0.04)));
+    float c = 1.0 / (0.02 + dot(q - float2(0.14, 0.36), q - float2(0.14, 0.36)));
+    float d = 1.0 / (0.02 + dot(q - float2(-0.40, 0.12), q - float2(-0.40, 0.12)));
+    a *= a; b *= b; c *= c; d *= d;
+    return (float3(0.13, 0.30, 1.00) * a + float3(1.00, 0.10, 0.24) * b +
+            float3(1.00, 0.66, 0.24) * c + float3(0.44, 0.17, 1.00) * d) / (a + b + c + d) * (1.0 - max(own.w, 0.0)) +
+           (own.rgb * 0.72 * a + own.rgb * c + clamp(own.rgb * 0.75 + 0.28, 0.0, 1.0) * b +
+            clamp(own.rgb.gbr * 0.35 + own.rgb * 0.75, 0.0, 1.0) * d) / (a + b + c + d) * max(own.w, 0.0);
+}
+
+// Fine bright threads inside the glass, bending as it turns.
+static float threads(float2 q, float t) {
+    float2 w = q * 2.7;
+    w += 0.42 * float2(sin(w.y * 1.5 + t * 0.9), cos(w.x * 1.3 - t * 0.7));
+    w += 0.16 * float2(sin(w.y * 2.6 - t * 1.1), cos(w.x * 2.3 + t * 0.8));
+    float s = abs(sin(w.x * 1.3 + w.y * 2.4));
+    float r = abs(sin(w.x * 2.1 - w.y * 1.4 + 1.3));
+    return 0.75 * pow(1.0 - s, 5.0) + 0.40 * pow(1.0 - r, 6.0);
+}
+
+static float3 app_bent(texture2d<float> app, float2 uv, float2 bend, float soft) {
+    return float3(app.sample(smp, uv + bend * 1.18, level(soft)).r,
+                  app.sample(smp, uv + bend, level(soft)).g,
+                  app.sample(smp, uv + bend * 0.82, level(soft)).b);
+}
+
+// Where a ray through `p` meets a sheet turned by `yaw` and `pitch`; z is how far back it is.
+static float3 on_sheet(float2 p, float yaw, float pitch) {
+    float eye = 2.1;
+    float3 right = float3(cos(yaw), 0.0, sin(yaw));
+    float3 down = float3(-sin(yaw) * sin(pitch), cos(pitch), cos(yaw) * sin(pitch));
+    float3 normal = cross(right, down);
+    float3 ray = float3(p, eye);
+    float k = dot(float3(0.0, 0.0, eye), normal) / dot(ray, normal);
+    float3 hit = ray * k - float3(0.0, 0.0, eye);
+    return float3(dot(hit, right), dot(hit, down), hit.z);
+}
+
+// The page coming to rest: it arrives a little large and low, its rows one after another from the
+// top, and springs into place. Exactly still by the time `s` reaches 1.
+static float2 land(float2 uv, float s, float reach) {
+    float row = clamp((s - 0.20 * uv.y) / 0.80, 0.0, 1.0);
+    float left = 1.0 - row;
+    float spring = exp(-4.6 * row) * cos(row * 8.2) * left;
+    float2 from = float2(0.5, 0.42);
+    float2 at = from + (uv - from) * (1.0 - 0.070 * reach * spring);
+    at.y -= 0.040 * reach * spring;
+    at.x += 0.010 * reach * spring * sin(uv.y * 9.0 + row * 5.0);
+    return at;
+}
+// Light that runs down the page as it lands.
+static float gleam(float2 uv, float s) {
+    float at = (uv.y + uv.x * 0.32) - mix(-0.35, 1.75, s);
+    return (exp(-sq(at * 9.0)) + 0.35 * exp(-sq(at * 3.0))) * (1.0 - s) * smoothstep(0.0, 0.12, s);
+}
+
+struct Glass { float3 color; float body; float2 bend; };
+
+// One piece of coloured glass: dark in the middle, lit along the rim. `d` is in screen widths.
+static Glass glass(float d, float2 n, float3 ink, float depth, float px) {
+    Glass g;
+    g.body = smoothstep(px, -px, d);
+    float in_ = max(-d, 0.0) / depth;
+    float slope = 1.0 - clamp(in_, 0.0, 1.0);
+    float tilt = slope * slope;
+    float light = max(dot(n, normalize(float2(-0.45, -0.9))), 0.0);
+    float under = max(dot(n, normalize(float2(0.5, 0.85))), 0.0);
+    float rim = exp(-in_ * 5.5);
+    g.color = ink * (0.16 + 0.62 * tilt + 0.75 * rim);
+    g.color += (ink * 0.35 + 0.65) * rim * (0.16 + 0.75 * light * light + 0.40 * under * under);
+    g.bend = -n * tilt;
+    return g;
+}
+
+static float hash2(float2 q) { return fract(sin(dot(q, float2(127.1, 311.7))) * 43758.547); }
+static float value_noise(float2 q) {
+    float2 c = floor(q);
+    float2 f = q - c;
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash2(c), hash2(c + float2(1.0, 0.0)), f.x), mix(hash2(c + float2(0.0, 1.0)), hash2(c + float2(1.0, 1.0)), f.x), f.y);
+}
+// The corners of a cell are worked out from four sides and have to agree to the last bit, or a line shows.
+static float calm_hash(float2 q) {
+    float3 h = fract(float3(q.x, q.y, q.x) * 0.1031);
+    h += dot(h, float3(h.y, h.z, h.x) + 33.33);
+    return fract((h.x + h.y) * h.z);
+}
+static float calm_noise(float2 q) {
+    float2 c = floor(q);
+    float2 f = q - c;
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(calm_hash(c), calm_hash(c + float2(1.0, 0.0)), f.x), mix(calm_hash(c + float2(0.0, 1.0)), calm_hash(c + float2(1.0, 1.0)), f.x), f.y);
+}
+static float round_box(float2 q, float2 half_, float corner) {
+    float2 e = abs(q) - half_ + corner;
+    return length(max(e, 0.0)) + min(max(e.x, e.y), 0.0) - corner;
+}
+
+// MARK: Neon: a sign that flickers on, then one ring of it uncovers the page and bends it
+static float3 neon(texture2d<float> app, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
+                   float3 ink, float t, float r, float whole, float px) {
+    float on = ease(0.06, 0.40, t);
+    float lit = on * (1.0 - 0.55 * exp(-sq((t - 0.24) / 0.022)) - 0.30 * exp(-sq((t - 0.37) / 0.020)));
+    float zoom = 1.0 - 0.46 * exp(-t * 5.2) * cos(t * 7.0);
+    float size = 0.40 * zoom * (1.0 + 0.012 * sin(t * 2.1)) * (1.0 + 0.34 * sq(ease(0.0, 0.5, r)));
+    float2 at = p / size;
+    at += 0.012 * float2(sin(at.y * 6.5 + t * 2.4) + 0.4 * sin(at.y * 13.0 - t * 1.7), cos(at.x * 5.5 - t * 2.0) + 0.4 * cos(at.x * 11.0 + t * 1.6));
+    float3 soft = mark_soft(mark, at, 0.036);
+    float d = mark_at(mark, at) * size;
+    float inner = min(soft.z * size, 0.0);
+    float2 n = soft.xy / max(length(soft.xy), 0.72);
+    float gone = 1.0 - ease(0.0, 0.34, r);
+    float far = length(p);
+    float beat = 0.88 + 0.12 * sin(t * 4.6);
+    float3 color = ink * 0.17 * exp(-far * far * 13.0) * lit * beat * gone;
+    float around = atan2(p.y, p.x + 0.00001);
+    for (int i = 0; i < 2; i++) {
+        float ph = fract(max(t - 0.42 - 0.62 * float(i), 0.0) / 1.24);
+        float live = step(0.42 + 0.62 * float(i), t);
+        float ring = 0.15 + 0.42 * (1.0 - sq(1.0 - ph)) + 0.004 * sin(around * 5.0 + t * 1.8 + float(i));
+        float w = 0.0035 + 0.014 * ph;
+        float e = (far - ring) / w;
+        color += ink * (0.75 * exp(-e * e) + 0.16 * exp(-abs(e) * 0.35)) * pow(1.0 - ph, 1.9) * ease(0.0, 0.1, ph) * live * gone * 0.8;
+    }
+    color += ink * (0.72 * exp(-max(d, 0.0) * 36.0) + 0.24 * exp(-max(d, 0.0) * 9.0)) * lit * beat * gone;
+    float deep = 1.0 - clamp(-inner / 0.017, 0.0, 1.0);
+    float top = max(dot(n, float2(-0.45, -0.89)), 0.0);
+    float3 tube = ink * (0.72 + 0.40 * deep) + (ink * 0.45 + 0.55) * pow(deep, 2.4) * (0.22 + 0.85 * top * top);
+    tube += (ink * 0.4 + 0.6) * 0.22 * exp(-sq((-inner - 0.008) / 0.0035));
+    color = mix(color, tube * lit, smoothstep(px, -px, d) * gone * on);
+    if (r > 0.0) {
+        float2 way = p / max(far, 0.001);
+        float push = 0.0, lines = 0.0, inside = 0.0;
+        for (int i = 0; i < 2; i++) {
+            float go = clamp((whole - 0.02 - 0.24 * float(i)) / 0.74, 0.0, 1.0);
+            float loud = i == 0 ? 1.0 : 0.30;
+            float ring = 1.50 * pow(go, 1.32) + 0.010 * min(go * 3.0, 1.0) * (sin(around * 4.0 + t * 2.1 + float(i) * 2.0) + 0.5 * sin(around * 7.0 - t * 2.6));
+            float e = far - ring;
+            float wide = 0.045 + 0.050 * go;
+            float there = ease(0.0, 0.05, go) * (1.0 - ease(0.72, 1.0, go));
+            push += loud * there * (0.105 * (e / wide) * exp(-sq(e / wide)) + 0.010 * sin(e * 58.0) * exp(-abs(e) * 8.0));
+            lines += loud * there * (0.95 * exp(-abs(e) * 105.0) + 0.28 * exp(-abs(e) * 16.0));
+            if (i == 0) { inside = max(smoothstep(0.004, -0.004, e) * ease(0.0, 0.02, go), step(0.999, go)); }
+        }
+        float2 bend = way * push * square;
+        float3 seen = app_bent(app, page, bend, 0.0) * mix(0.70, 1.0, ease(0.20, 0.85, whole)) + ink * gleam(uv, ease(0.2, 1.0, whole)) * 0.10;
+        float3 tint = mix(seen, tube, smoothstep(px, -px, d) * gone * 0.8);
+        color = mix(color, tint + ink * 0.35 * exp(-max(d, 0.0) * 30.0) * gone, inside);
+        color += lines * (ink * 0.92 + 0.08);
+    }
+    return color;
+}
+
+// MARK: Prism: light runs through a clear logo and comes out in colours
+static float3 fan_ink(float h, float4 own) {
+    h = fract(h) * 4.0;
+    float3 a = float3(1.00, 0.20, 0.42), b = float3(1.00, 0.55, 0.22), c = float3(0.35, 0.75, 1.00), e = float3(0.55, 0.28, 1.00);
+    float f = smoothstep(0.0, 1.0, fract(h));
+    float3 many = h < 1.0 ? mix(a, b, f) : h < 2.0 ? mix(b, c, f) : h < 3.0 ? mix(c, e, f) : mix(e, a, f);
+    return mix(many, clamp(own.rgb * (0.75 + 0.45 * sin(h * 1.5708)) + 0.10, 0.0, 1.0), max(own.w, 0.0));
+}
+// How far the turning glass has got past a point: it opens in the middle and goes round like a clock's
+// hand from the top, bent into a spiral. The last eighth of the turn runs back to meet the start, so there
+// is no line where they join.
+static float turned(float2 p, float front) {
+    float round_ = fract(atan2(p.x, -p.y + 0.00001) / 6.2831853 + 0.16 * length(p));
+    float late = round_ < 0.86 ? round_ / 0.86 : 1.0 - smoothstep(0.86, 1.0, round_);
+    return front - 0.72 * late * smoothstep(0.0, 0.10, length(p)) - 0.42 * length(p);
+}
+// Curtains of light that bend, bunch up and thin out, with no order to them.
+static float curtains(float2 p, float t) {
+    float2 w = p + 0.22 * (float2(calm_noise(p * 2.3 + float2(t * 0.5, 3.0)), calm_noise(p * 2.3 + float2(7.0, -t * 0.45))) - 0.5);
+    w += 0.10 * (float2(calm_noise(w * 5.0 + float2(1.0, t * 0.7)), calm_noise(w * 5.0 + float2(-t * 0.6, 4.0))) - 0.5);
+    float2 way = w / max(length(w), 0.02);
+    float folds = calm_noise(way * 2.1 + float2(t * 0.25, 2.0)) * 0.65 + calm_noise(way * 6.5 - float2(3.0, t * 0.35)) * 0.35;
+    float thin = calm_noise(w * 3.1 + float2(-t * 0.4, 11.0));
+    return smoothstep(0.34, 0.86, folds) * (0.12 + 1.10 * thin * thin);
+}
+// The front of the turn, pushed out of true.
+static float wandering(float2 p, float front, float t) {
+    float push = calm_noise(p * 2.2 + float2(t * 0.45, 5.0)) - 0.5 + 0.22 * (calm_noise(p * 4.6 + float2(9.0, -t * 0.6)) - 0.5);
+    return turned(p, front) + 0.20 * push * smoothstep(0.02, 0.22, length(p)) * smoothstep(0.0, 0.25, front);
+}
+static float3 prism(texture2d<float> app, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
+                    float4 own, float t, float r, float whole, float px) {
+    float born = ease(0.0, 0.30, t), out_ = ease(0.38, 1.00, t), go = ease(0.0, 0.92, whole);
+    float yaw = 0.5 * exp(-t * 3.0) * cos(t * 3.4) * (1.0 - go);
+    float3 s = on_sheet(p, yaw, 0.0);
+    float size = 0.42 * mix(0.86, 1.0, 1.0 - exp(-t * 6.0)) * (1.0 + 0.16 * go);
+    float2 at = s.xy / size;
+    float3 soft = mark_soft(mark, at, 0.036);
+    float d = mark_at(mark, at) * size;
+    float inner = min(soft.z * size, 0.0);
+    float2 n = soft.xy / max(length(soft.xy), 0.72);
+    float far = length(p * float2(1.0, 0.9));
+    float around = atan2(p.y, p.x + 0.00001);
+    float turn = around / 6.2832 + 0.5 + 0.07 * t;
+    float3 many = fan_ink(turn + 0.10 * sin(far * 6.0 - t), own);
+    float reach = 0.10 + 0.70 * out_ + 1.2 * go;
+    float fan = curtains(p, t) * exp(-sq(far / reach) * 1.5) * ease(0.02, 0.24, far) * out_;
+    float3 color = fan_ink(turn + 0.35 * calm_noise(p * 2.0 + float2(t * 0.3, 0.0)), own) * fan * 1.05 * (1.0 - ease(0.45, 0.95, whole));
+    float sweep = exp(-sq((p.x + p.y * 0.4 - mix(-0.62, 0.62, ease(0.08, 0.78, t))) / 0.075));
+    float deep = 1.0 - clamp(-inner / 0.018, 0.0, 1.0);
+    float3 side = fan_ink(turn + 0.12 + n.x * 0.10, own);
+    float top = max(dot(n, float2(-0.45, -0.89)), 0.0), low = max(dot(n, float2(0.5, 0.86)), 0.0);
+    float3 clear_ = color * 0.35 + float3(0.06, 0.06, 0.09) + side * 0.60 * deep * deep * out_ + float3(0.16) * deep * deep + float3(0.80) * sweep;
+    clear_ += (0.5 + 0.5 * mix(float3(1.0), side, 0.5 * out_)) * pow(deep, 3.0) * (0.25 + 0.95 * top * top + 0.45 * low * low);
+    color += side * exp(-max(d, 0.0) * 18.0) * 0.12 * out_ + 0.10 * sweep * exp(-max(d, 0.0) * 30.0);
+    color = mix(color, clear_, smoothstep(px, -px, d));
+    if (r > 0.0) {
+        // A bent edge of glass sweeps round the screen and leaves the page behind it.
+        float pace = clamp(whole / 0.95, 0.0, 1.0);
+        float front = mix(0.0, 1.36, mix(pace, pace * pace * (3.0 - 2.0 * pace), 0.55));
+        float step_ = 0.016;
+        float f = wandering(p, front, t);
+        float2 slope = float2(wandering(p + float2(step_, 0.0), front, t) - wandering(p - float2(step_, 0.0), front, t),
+                              wandering(p + float2(0.0, step_), front, t) - wandering(p - float2(0.0, step_), front, t)) / (2.0 * step_);
+        float steep = max(length(slope), 0.42);
+        float2 way = slope / steep;
+        // Where the turn runs back the field is steep, and the glass would never seem to leave.
+        float e = f > 0.0 ? max(f / steep, f / 0.9) : f / steep;
+        float wide = 0.090 + 0.05 * pace;
+        float calm = 1.0 - ease(0.72, 0.98, whole);
+        // Strongest at the edge, then a few weaker waves that follow it round.
+        // Clear and bright in some places, almost not there in others.
+        float strong = smoothstep(0.30, 0.68, 0.80 * calm_noise(p * 2.6 + float2(t * 0.6, 21.0)) + 0.20 * calm_noise(p * 6.0 - float2(t * 0.9, 2.0)));
+        float push = mix(0.30, 1.0, strong) * 0.105 * exp(-sq(e / wide)) + 0.008 * sin(e * 30.0) * exp(-max(e, 0.0) * 5.0) * smoothstep(0.0, 0.05, e);
+        float2 drag = float2(-p.y, p.x) / max(length(p), 0.05) * 0.050 * exp(-sq(e / (wide * 1.8))) * smoothstep(0.0, 0.16, length(p));
+        float2 bend = (way * push + drag) * calm * square;
+        // Each colour bends by its own amount, which is what draws the rainbow along the edge.
+        float3 seen = float3(app.sample(smp, page + bend * 1.22, level(0.0)).r,
+                             app.sample(smp, page + bend, level(0.0)).g,
+                             app.sample(smp, page + bend * 0.78, level(0.0)).b);
+        float blur_ = mix(0.150, 0.010, strong);
+        float open = max(smoothstep(-blur_, blur_, e), ease(0.95, 1.0, whole));
+        color = mix(color, seen, open);
+        float3 bow = fan_ink(turn + e * 3.0, own);
+        float shine = (0.70 * exp(-sq(e / 0.0050)) + 0.36 * exp(-sq((e - 0.035) / 0.026))) * strong + (0.10 + 0.22 * strong) * exp(-abs(e) * 13.0);
+        // Aurora hanging behind the edge, over the page it has just uncovered.
+        float veil = curtains(p * 1.25 + 0.3 * way * e, t * 1.3 + 4.0) * smoothstep(-0.03, 0.05, e) * exp(-max(e, 0.0) * 4.2);
+        shine += 0.75 * veil;
+        color += (bow * 0.85 + 0.15) * shine * calm * (1.0 - 0.6 * color);
+    }
+    return color * born;
+}
+
+// MARK: Melt: the logo rises out of a drop, softens, runs, and the page shows through what it leaves
+static float melt_field(texture2d<float> mark, float2 p, float t, float whole) {
+    float form = ease(0.02, 0.40, t), m = ease(0.40, 1.30, t), go = ease(0.0, 0.94, whole);
+    float spring = 1.0 - exp(-t * 7.0) * cos(t * 12.0);
+    float size = 0.44 * (0.55 + 0.45 * spring);
+    // Slow swells travel through it, larger the softer it gets.
+    float2 w = p + (0.004 + 0.015 * m) * float2(sin(p.y * 9.0 + t * 2.1) + 0.5 * sin(p.y * 17.0 - t * 1.6), 0.7 * sin(p.x * 10.0 - t * 1.8));
+    w.y -= 0.050 * m * (1.0 + 0.45 * sin(p.x * 9.0 + 1.0 + t * 0.6)) * smoothstep(-0.25, 0.20, p.y);
+    float logo = mark_at(mark, float2(w.x, w.y / (1.0 + 0.10 * m)) / size) * size - 0.010 * m - 0.030 * (1.0 - form);
+    float drop_ = length(p * float2(0.92, 1.08)) - 0.115 * spring;
+    float b = mix(drop_, logo, form);
+    for (int i = 0; i < 6; i++) {
+        float f = float(i);
+        float x0 = (i == 0 ? -0.142 : i == 1 ? -0.078 : i == 2 ? -0.012 : i == 3 ? 0.050 : i == 4 ? 0.112 : 0.168);
+        float since = max(t - 0.44 - 0.30 * hash2(float2(f, 8.1)), 0.0);
+        // Slow to let go, quick, then held back by its own thread.
+        float fall = 1.0 - exp(-sq(since * 1.75));
+        if (since <= 0.0) { continue; }
+        float grown = 1.0 - exp(-sq(since * 3.4));
+        float thick = 0.0095 + 0.0075 * hash2(float2(f, 5.3));
+        float len = (0.15 + 0.46 * hash2(float2(f, 3.7))) * fall + 0.007 * sin(since * 5.0 + f) * grown;
+        float y0 = 0.112 + 0.02 * m - 0.35 * p.x * p.x;
+        float x = p.x - x0 - 0.006 * sin(p.y * 9.0 + f * 2.0 + t * 1.3) * grown;
+        float along = clamp((p.y - y0) / max(len, 0.001), 0.0, 1.0);
+        // Wide where it leaves the logo, a thin neck, and a heavy bead at the end.
+        float neck = thick * mix(1.35, 0.46, smoothstep(0.0, 0.50, along)) * mix(1.0, 0.80, fall);
+        float e = length(float2(x, p.y - (y0 + along * len))) - neck * grown;
+        float bead = length(float2(x * 1.06, (p.y - y0 - len) * (0.84 - 0.10 * fall))) - thick * (1.35 + 0.45 * fall) * grown;
+        b = smin2(b, smin2(e, bead, 0.040) + 0.030 * (1.0 - grown), 0.002 + 0.048 * grown);
+    }
+    // It lets go: it spreads as a sheet, running faster in some places than in others.
+    float swell = 1.0 + 0.55 * (calm_noise(float2(p.x * 3.6, p.y * 1.7 - t * 0.7)) - 0.5) + 0.16 * p.y;
+    return b - 1.30 * pow(go, 2.0) * mix(swell, 1.0, go * go);
+}
+static float3 melting(texture2d<float> app, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
+                      float3 ink, float t, float r, float whole, float px) {
+    float d = melt_field(mark, p, t, whole);
+    float e = 0.013;
+    float2 n = float2(melt_field(mark, p + float2(e, 0.0), t, whole) - melt_field(mark, p - float2(e, 0.0), t, whole),
+                      melt_field(mark, p + float2(0.0, e), t, whole) - melt_field(mark, p - float2(0.0, e), t, whole)) / (2.0 * e);
+    n /= max(length(n), 0.80);
+    float m = ease(0.42, 1.05, t), go = ease(0.0, 0.94, whole), hold = 1.0 - ease(0.45, 0.98, whole);
+    float3 color = ink * (0.46 * exp(-max(d, 0.0) * 22.0) + 0.15 * exp(-max(d, 0.0) * 5.0)) * (1.0 - go);
+    float in_ = clamp(-d / 0.032, 0.0, 1.0);
+    float slope = 1.0 - in_ * (2.0 - in_);
+    float tilt = slope;
+    // Folds of light that pour down inside it.
+    float2 w = float2(p.x * 7.0, p.y * 3.2 - t * 1.15);
+    w += 0.55 * float2(sin(w.y * 1.7 + t * 0.8), sin(w.x * 1.3 - t * 0.6));
+    w += 0.28 * float2(sin(w.y * 3.1 - t * 0.9), sin(w.x * 2.7 + t * 0.7));
+    float fold = 0.5 + 0.5 * sin(w.x * 1.5 + w.y * 2.2);
+    float sheen = pow(fold, 3.0), dark = pow(1.0 - fold, 2.0);
+    float3 red = ink * (0.46 + 0.36 * tilt - 0.24 * dark) + (ink * 0.55 + 0.14) * sheen * 0.62;
+    float2 ripple = float2(cos(w.x * 1.5 + w.y * 2.2), sin(w.y * 1.9 - w.x)) * 0.5;
+    float2 bend = -n * tilt * 0.090 * hold + 0.016 * hold * m * ripple;
+    float3 seen = app_bent(app, page, bend * square, 0.0);
+    float through = ease(0.02, 0.40, whole);
+    float3 body = mix(red, seen * mix(float3(1.10, 0.66, 0.70), float3(1.0), ease(0.35, 0.95, whole)) + ink * (0.12 + 0.16 * sheen) * hold, through);
+    // The room in its surface: one broad window above, a softer light below, both carried by the swells.
+    float2 face = n * slope + 0.16 * ripple * (1.0 - slope);
+    float top = max(dot(face, float2(-0.45, -0.89)), 0.0), low = max(dot(face, float2(0.5, 0.86)), 0.0);
+    body += (ink * 0.35 + 0.65) * (0.95 * smoothstep(0.30, 0.72, top) * smoothstep(0.02, 0.22, in_) + 0.42 * smoothstep(0.42, 0.90, low)) * hold;
+    body += (ink * 0.6 + 0.4) * 0.22 * pow(slope, 3.0) * hold;
+    color = mix(color, body, smoothstep(px, -px, d));
+    color = mix(color, app.sample(smp, page, level(0.0)).rgb, ease(0.84, 1.0, whole));
+    return color * ease(0.0, 0.14, t);
+}
+
+// MARK: Equalizer: liquid bars in a line, running together into the logo without stopping
+// How loud a band is: neighbours move together, the low ones with the beat.
+static float loudness(float f, float t) {
+    float wave_ = calm_noise(float2(f * 0.62 + 20.0, t * 4.6)) * 0.62 + calm_noise(float2(f * 1.9 + 40.0, t * 8.5)) * 0.38;
+    float beat = exp(-fract(t * 2.3 + 0.35) * 3.6) * exp(-abs(f) * 0.42);
+    return clamp(0.12 + 0.86 * wave_ + 0.42 * beat, 0.0, 1.15);
+}
+static float bar_height(float f, float t) {
+    float amp = 1.0 - exp(-max(t - 0.018 * abs(f), 0.0) * 10.0) * cos(max(t - 0.018 * abs(f), 0.0) * 12.0);
+    return 0.024 + 0.205 * amp * (1.0 - 0.50 * sq(f / 6.0)) * loudness(f, t);
+}
+static float bars_field(texture2d<float> mark, float2 p, float t, float r, float whole) {
+    float go = ease(0.0, 0.90, whole);
+    float set_ = ease(1.14, 1.28, t);
+    float since = max(t - 1.16, 0.0);
+    float jelly = exp(-since * 6.0) * sin(since * 25.0);
+    float2 b = p / float2(1.0 + 0.20 * jelly, 1.0 - 0.20 * jelly);
+    float d = 10.0;
+    if (set_ < 1.0) {
+        for (int i = 0; i < 13; i++) {
+            float f = float(i) - 6.0;
+            float edge = abs(f) / 6.0;
+            float h = bar_height(f, t);
+            float q = ease(0.0, 1.0, clamp((t - 0.76 - 0.10 * edge) / 0.34, 0.0, 1.0));
+            float hh = mix(h, 0.10, ease(0.0, 0.35, q));
+            for (int j = 0; j < 3; j++) {
+                float lo = j == 0 ? -0.315 : j == 1 ? -0.375 : -0.435;
+                float hi = j == 0 ? 0.395 : j == 1 ? 0.425 : 0.435;
+                float mid = j == 0 ? -0.190 : j == 1 ? 0.040 : 0.268;
+                float thick = j == 0 ? 0.030 : j == 1 ? 0.036 : 0.043;
+                float tx = mix(lo, hi, (float(i) + 0.5) / 13.0);
+                float ty = mid - 0.62 * tx * tx + 0.03 * tx;
+                float2 c = float2(mix(f * 0.0585, tx * 0.44, q), mix((float(j) - 1.0) * hh * 0.6667, ty * 0.44, q));
+                float wide = mix(0.0185, (hi - lo) * 0.44 / 26.0 + 0.008, ease(0.35, 1.0, q));
+                float tall = mix(hh * 0.3334 + 0.026 * (1.0 - ease(0.0, 0.22, q)), thick * 0.44, q);
+                float2 l = b - c;
+                l.y -= (-1.24 * tx + 0.03) * q * l.x;
+                float e = round_box(l, float2(wide, tall), min(min(wide, tall), 0.0185));
+                d = smin2(d, e, 0.0015 + 0.0305 * ease(0.02, 0.4, q));
+            }
+            // The peak it reached a moment ago stays above it, and sinks back in.
+            float peak = max(bar_height(f, t), max(bar_height(f, t - 0.07) - 0.006, bar_height(f, t - 0.15) - 0.020)) + 0.020;
+            float2 cap = b - float2(f * 0.0585, -mix(peak, hh * 0.6, ease(0.0, 0.30, q)));
+            d = smin2(d, round_box(cap, float2(0.0170, 0.0052), 0.0050) + 0.030 * ease(0.15, 0.40, q) + 0.02 * (1.0 - ease(0.05, 0.22, t)), 0.006 + 0.020 * ease(0.0, 0.3, q));
+        }
+    }
+    if (set_ > 0.0) {
+        float2 at = b / 0.44;
+        at += 0.045 * exp(-since * 5.0) * float2(sin(at.y * 8.0 + t * 15.0), cos(at.x * 7.0 - t * 13.0));
+        d = mix(d, mark_at(mark, at) * 0.44 - 0.003, set_);
+    }
+    return d - 1.35 * pow(go, 2.0);
+}
+static float3 liquid_bars(texture2d<float> app, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
+                          float4 own, float t, float r, float whole, float px) {
+    float d = bars_field(mark, p, t, r, whole);
+    float e = 0.009;
+    float2 n = float2(bars_field(mark, p + float2(e, 0.0), t, r, whole) - bars_field(mark, p - float2(e, 0.0), t, r, whole),
+                      bars_field(mark, p + float2(0.0, e), t, r, whole) - bars_field(mark, p - float2(0.0, e), t, r, whole)) / (2.0 * e);
+    n /= max(length(n), 0.72);
+    float go = ease(0.0, 0.90, whole), hold = 1.0 - ease(0.42, 0.96, whole);
+    // Colours that drift through the glass and round its edge, like oil on a bubble.
+    float drift = p.x * 0.9 + 0.22 * sin(p.y * 7.0 + t * 1.6) + 0.12 * sin(p.x * 11.0 - t * 2.2) + t * 0.16;
+    float3 tone = fan_ink(drift, own);
+    float3 film = fan_ink(drift + 0.35 + 0.22 * n.x + 0.16 * n.y, own);
+    float3 color = tone * (0.30 * exp(-max(d, 0.0) * 24.0) + 0.17 * exp(-max(d, 0.0) * 5.5)) * ease(0.0, 0.2, t) * (1.0 - go);
+    // What stands on a dark, polished floor is seen in it.
+    float bars = 1.0 - ease(0.78, 1.06, t);
+    float under = p.y - 0.262;
+    if (under > 0.0 && t < 1.35 && whole <= 0.0) {
+        float back = bars_field(mark, float2(p.x + 0.0030 * sin(p.y * 80.0 + t * 5.0) * (0.4 + under * 6.0), 0.524 - p.y), t, r, whole);
+        color += tone * (0.34 * smoothstep(0.012, -0.012, back) + 0.10 * exp(-max(back, 0.0) * 30.0)) * exp(-under * 8.0) * ease(0.0, 0.02, under) * (1.0 - ease(1.00, 1.32, t));
+    }
+    float in_ = clamp(-d / 0.024, 0.0, 1.0);
+    float slope = 1.0 - in_, tilt = slope * slope;
+    float3 body = tone * (0.26 + 0.40 * tilt) + film * 0.42 * pow(slope, 1.5);
+    // While they are bars: lit from the loud end, scored into fine steps, with a bright core.
+    float rise = clamp(abs(p.y) / 0.20, 0.0, 1.0);
+    float steps = smoothstep(0.10, 0.34, abs(fract(p.y / 0.0150) - 0.5) * 2.0 * -1.0 + 1.0);
+    float across = abs(fract(p.x / 0.0585 + 0.5) - 0.5) * 0.0585;
+    body *= mix(1.0, (0.62 + 0.85 * rise) * mix(0.50, 1.0, steps), bars);
+    body += (tone * 0.6 + 0.4) * exp(-sq(across / 0.0050)) * (0.10 + 0.42 * rise * rise) * mix(0.4, 1.0, steps) * bars;
+    // As the logo it keeps threads of the same light.
+    body += (film * 0.8 + 0.3) * threads(p / 0.44, t * 1.3) * 0.46 * ease(1.14, 1.38, t);
+    float2 bend = -n * tilt * 0.080 * hold + 0.012 * hold * float2(sin(p.y * 12.0 + t * 4.0), cos(p.x * 11.0 - t * 3.6));
+    float3 seen = app_bent(app, page, bend * square, 0.0) + tone * gleam(uv, ease(0.2, 1.0, whole)) * 0.16;
+    body = mix(body, seen * mix(tone * 0.6 + 0.5, float3(1.0), ease(0.3, 0.9, whole)) + film * 0.14 * hold * slope, ease(0.03, 0.34, whole));
+    float top = max(dot(n, float2(-0.45, -0.89)), 0.0), low = max(dot(n, float2(0.5, 0.86)), 0.0);
+    body += (film * 0.45 + 0.55) * pow(slope, 3.0) * (0.16 + 1.0 * top * top + 0.55 * low * low) * hold;
+    body += 0.50 * exp(-sq((in_ - 0.45) / 0.13)) * pow(top, 4.0) * hold;
+    color = mix(color, body, smoothstep(px, -px, d));
+    color = mix(color, app.sample(smp, page, level(0.0)).rgb, ease(0.86, 1.0, whole));
+    return color * ease(0.0, 0.10, t);
+}
+
+// MARK: Magnetic: dust that is drawn into the logo and let go again
+static float3 magnetic(texture2d<float> app, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
+                       float3 ink, float t, float r, float whole, float px) {
+    float go = ease(0.0, 1.0, whole);
+    float held = ease(0.55, 0.92, t) * (1.0 - ease(0.0, 0.3, whole));
+    float snap = 1.0 + 0.10 * exp(-max(t - 0.86, 0.0) * 8.0) * sin(max(t - 0.86, 0.0) * 24.0);
+    float size = 0.44 * snap;
+    float d = mark_at(mark, p / size) * size;
+    float3 color = ink * held * (0.36 * exp(-max(d, 0.0) * 22.0) + 0.10 * exp(-max(d, 0.0) * 6.0));
+    float3 dust = float3(0.0);
+    for (int i = 0; i < 12; i++) {
+        float f = float(i);
+        float seed = hash2(float2(f, 1.3));
+        float come = clamp((t - 0.03 - 0.22 * seed) / 0.72, 0.0, 1.0);
+        float left = pow(1.0 - come, 2.6);
+        float away = pow(go, 1.25) * (0.7 + 2.6 * hash2(float2(f, 9.0)));
+        // Each layer is the logo seen through its own swirl, wound up at first and thrown wide at the end.
+        float wide = 1.0 + left * (1.6 + 3.2 * hash2(float2(f, 6.1))) + away * 2.2;
+        float spin = left * (1.5 + 1.6 * seed) * (i % 2 == 0 ? 1.0 : 0.6) - away * 0.35;
+        float2 q = p + (left * 0.16 + away * 0.10) * (float2(value_noise(p * 5.0 + f * 3.1 + t * 0.6), value_noise(p * 5.0 - f * 2.3 - t * 0.5)) - 0.5);
+        q = float2(q.x * cos(spin) - q.y * sin(spin), q.x * sin(spin) + q.y * cos(spin)) / wide;
+        float2 grid = q * 88.0 + float2(hash2(float2(f, 11.0)), hash2(float2(f, 13.0))) * 40.0;
+        float2 cell = floor(grid);
+        float2 off = 0.58 * (float2(hash2(cell + f), hash2(cell - f * 2.0)) - 0.5);
+        float2 rest = (cell + 0.5 + off - float2(hash2(float2(f, 11.0)), hash2(float2(f, 13.0))) * 40.0) / 88.0;
+        float there = smoothstep(0.004, -0.006, mark_at(mark, rest / size) * size);
+        float2 l = (fract(grid) - 0.5 - off) * wide;
+        float big = 0.15 + 0.13 * hash2(cell + 5.0);
+        float z = dot(l, l) / (big * big);
+        float glint = 0.55 + 0.45 * sin(t * 9.0 + hash2(cell) * 40.0);
+        float3 shade = mix(ink, float3(1.0, 0.66, 0.56), pow(hash2(cell + 21.0), 3.0));
+        dust += shade * there * (exp(-z * 1.5) + 0.10 * exp(-z * 0.25)) * glint * mix(0.75, 1.0, come);
+    }
+    dust *= ease(0.0, 0.12, t) * (1.0 - ease(0.55, 1.0, whole));
+    float far = length(p * float2(1.0, 0.85));
+    float open = smoothstep(0.14, -0.14, far + 0.10 * value_noise(p * 6.0 + 3.0) - 1.75 * pow(go, 1.15) + 0.12) * ease(0.0, 0.08, whole);
+    float2 bend = p / max(far, 0.01) * 0.030 * exp(-sq((far - 1.6 * pow(go, 1.15)) / 0.16)) * (1.0 - ease(0.6, 1.0, whole)) * square;
+    float3 seen = app_bent(app, page, bend, 2.0 * (1.0 - ease(0.1, 0.7, whole)));
+    color = mix(color, seen, max(open, ease(0.86, 1.0, whole)));
+    return color + (1.0 - exp(-dust * 1.25));
+}
+
+static float3 disc_spectrum(float x) {
+    // Visible light from violet at 0 to red at 1.
+    float3 y = 1.0 - 14.0 * float3((x - 0.80) * (x - 0.80), (x - 0.50) * (x - 0.50), (x - 0.20) * (x - 0.20));
+    float3 c = max(y, 0.0);
+    c.x += 0.32 * max(1.0 - 70.0 * (x - 0.03) * (x - 0.03), 0.0);
+    return c;
+}
+
+static float disc_line(float r, float at, float width) {
+    float d = (r - at) / width;
+    return exp(-d * d);
+}
+
+// A compact disc from above, `wide` pixels across. print: 0 cover, 1 bare, 2 ink.
+static float4 disc_color(texture2d<float> first, sampler smp, float2 uv, float wide, float spin, float print, float2 lean, float3 inked) {
+    float2 p = (uv - 0.5) * 2.03;
+    float r = length(p);
+    if (r > 1.01) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float px = 2.6 / max(wide, 1.0);
+    float2 outward = p / max(r, 0.001);
+    float2 along = float2(-outward.y, outward.x);
+    float3 view = normalize(float3(-p.x, -p.y, 3.1));
+
+    // Tracks closer together than the eye can see: each lamp comes back as a bright spoke, and to either side
+    // of straight back every colour leaves at an angle of its own.
+    float3 fans = float3(0.0, 0.0, 0.0);
+    float spokes = 0.0;
+    float gloss = 0.0;
+    for (int i = 0; i < 4; i++) {
+        float3 lamp = float3(-1.15, -1.75, 2.1);
+        float power = 1.0;
+        if (i == 1) { lamp = float3(1.75, 0.65, 1.9); power = 0.62; }
+        if (i == 2) { lamp = float3(-0.35, 2.3, 1.7); power = 0.50; }
+        if (i == 3) { lamp = float3(1.0, -2.6, 1.2); power = 0.34; }
+        float3 toward = normalize(float3(lamp.x + lean.x * 1.7 - p.x, lamp.y + lean.y * 1.7 - p.y, lamp.z));
+        float2 bend = float2(toward.x + view.x, toward.y + view.y);
+        float across = dot(outward, bend);
+        float with = dot(along, bend);
+        float narrow = exp(-with * with * 58.0);
+        float broad = exp(-with * with * 11.0);
+        float3 split = float3(0.0, 0.0, 0.0);
+        for (int m = 1; m < 5; m++) {
+            float nm = 1600.0 * abs(across) / float(m);
+            split += disc_spectrum((nm - 395.0) / 300.0) / (0.65 + 0.55 * float(m));
+        }
+        fans += split * (0.72 * narrow + 0.28 * broad) * power;
+        spokes += (0.75 * exp(-with * with * 150.0) + 0.25 * narrow) * power * exp(-across * across * 0.7);
+        gloss += exp(-dot(bend, bend) * 5.5) * power;
+    }
+
+    // The room in it: light above, dark below.
+    float room = 0.5 + 0.5 * sin(dot(p, float2(0.55, -0.95)) * 1.5 + lean.x * 1.8 - lean.y * 1.4);
+    float ring = floor(r * 210.0);
+    float grain = fract(sin(ring * 78.233) * 43758.5453) - 0.5;
+    float3 foil = float3(0.27, 0.275, 0.295) + float3(0.25, 0.25, 0.26) * room + grain * 0.022;
+    foil = foil * (0.80 + 0.35 * spokes) + fans * 0.60 + spokes * 0.40;
+
+    float bare = print > 0.5 && print < 1.5 ? 1.0 : 0.0;
+    float turn = spin;
+    float2 q = float2(p.x * cos(turn) + p.y * sin(turn), -p.x * sin(turn) + p.y * cos(turn));
+    float3 ink = print > 1.5 ? inked : first.sample(smp, q * 0.5 + 0.5).xyz;
+    // Lacquer over the print: it shines, and a little of the foil's colour comes through.
+    // A window across the room, seen in the lacquer.
+    float2 pane = float2(p.x * 0.94 + p.y * 0.34, -p.x * 0.34 + p.y * 0.94) + float2(0.34, 0.50) - lean * 0.55;
+    pane += 0.05 * p * r;
+    float2 frame = abs(pane) - float2(0.25, 0.17);
+    float window = (1.0 - smoothstep(-0.012, 0.020, max(frame.x, frame.y))) * smoothstep(0.004, 0.016, abs(pane.x)) * smoothstep(0.004, 0.016, abs(pane.y));
+    float shine = 0.085 * window + 0.16 * spokes + 0.10 * gloss + 0.05 * room;
+    float3 printed = ink * (0.84 + 0.14 * room) + shine * float3(0.96, 0.98, 1.0) + fans * 0.15;
+    // The tracks under the print catch the light as fine rings.
+    printed *= 1.0 + grain * 0.10 * (0.4 + spokes);
+
+    // Hole, clear plastic, bare foil, print, clear edge.
+    float metalFrom = 0.232, printFrom = bare > 0.5 ? 0.972 : 0.392, printTo = 0.972;
+    float3 clear = float3(0.045, 0.048, 0.055) + 0.05 * room + 0.16 * spokes;
+    float lit = 0.22 + 0.9 * min(spokes, 1.0);
+    clear += lit * 0.75 * disc_line(r, 0.206, 0.0045);
+    clear += lit * 0.42 * disc_line(r, 0.182, 0.007);
+    clear += lit * 0.95 * disc_line(r, 0.134, 0.0035);
+    clear += fans * 0.05;
+    float3 color = mix(clear, foil, smoothstep(metalFrom - px, metalFrom + px, r));
+    // The identification band: a shade darker, with a fine line each side.
+    // Pressed into the metal: the catalogue number and its bar code.
+    float sharp = 1.0 - smoothstep(0.006, 0.020, px);
+    if (sharp > 0.0 && r > 0.284 && r < 0.340) {
+        float turned_ = atan2(q.y, q.x + 0.00001);
+        float bars = step(0.46, fract(sin(floor(turned_ * 74.0) * 12.9898) * 43758.5453)) * step(0.35, turned_) * step(turned_, 1.45) * step(0.292, r) * step(r, 0.326);
+        float2 cell = float2(floor(turned_ * 60.0), floor((r - 0.300) * 230.0));
+        float letters = step(0.42, fract(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453)) * step(0.22, fract(turned_ * 15.0)) * step(-2.7, turned_) * step(turned_, -1.5) * step(0.300, r) * step(r, 0.322);
+        color *= 1.0 - 0.42 * sharp * max(bars, letters);
+    }
+    float band = smoothstep(metalFrom, metalFrom + 0.006, r) * (1.0 - smoothstep(0.268, 0.274, r));
+    color *= 1.0 - 0.20 * band;
+    color = mix(color, printed, smoothstep(printFrom - px, printFrom + px, r) * (1.0 - smoothstep(printTo - px, printTo + px, r)));
+    color *= 1.0 - 0.30 * disc_line(r, printFrom, 0.004) * (1.0 - bare);
+    float rim = smoothstep(printTo - px, printTo + px, r);
+    float3 edge = float3(0.10, 0.105, 0.115) + 0.10 * room + lit * 0.62 * disc_line(r, 0.991, 0.006) + fans * 0.22 + 0.25 * spokes;
+    color = mix(color, edge, rim);
+    // The hub is a little lower than the rest.
+    color *= 1.0 - 0.22 * disc_line(r, 0.216, 0.012);
+
+    float alpha = (1.0 - smoothstep(1.0 - px, 1.0 + px * 0.5, r)) * smoothstep(0.124 - px, 0.124 + px, r);
+    color = 1.0 - exp(-color * 1.55 - color * color * 0.55);
+    return float4(saturate(color) * alpha, alpha);
+}
+// MARK: CD: it comes in edge on, turning, with the light running over it, and opens through its middle
+static float4 cd_face(texture2d<float> cover, texture2d<float> mark, float2 q, float yaw, float pitch, float spin, float2 lean,
+                      float3 ink, float printed, float wide) {
+    float2 l = q;
+    float side = printed > 0.5 ? 0.0 : 2.0;
+    // The other side is all metal.
+    if (cos(yaw) * cos(pitch) < 0.0) { side = 1.0; l.x = -l.x; }
+    float4 disc = disc_color(cover, smp, l / 2.03 + 0.5, wide * max(abs(cos(yaw) * cos(pitch)), 0.14), spin, side, lean, ink * 0.34);
+    if (side > 1.5) {
+        float2 m = float2(l.x * cos(spin) + l.y * sin(spin), -l.x * sin(spin) + l.y * cos(spin));
+        float logo = mark_at(mark, (m - float2(0.0, -0.68)) / 0.42) * 0.42;
+        disc.xyz = mix(disc.xyz, float3(0.92) * disc.w, smoothstep(0.006, -0.006, logo) * step(0.42, length(m)));
+    }
+    // How thick it is, seen from the side: clear plastic that takes the light along its edge.
+    float2 back = float2(sin(yaw), -sin(pitch)) * 0.034;
+    float r = length(q);
+    if (r > 0.985) {
+        float nearest = clamp(-dot(q, back) / max(dot(back, back), 0.000001), 0.0, 1.0);
+        float d = length(q + back * nearest) - 1.0;
+        // Edge on, one pixel covers a lot of it.
+        float soft = max(0.004, 3.0 / wide / max(abs(cos(yaw) * cos(pitch)), 0.05));
+        float wall = smoothstep(soft, -soft, d) * (1.0 - disc.w);
+        float a = atan2(q.y, q.x + 0.00001);
+        float3 glassy = 0.16 + 0.55 * pow(0.5 + 0.5 * cos(a * 2.0 + 1.2 + lean.x * 2.0), 4.0) + 0.10 * cos(6.2832 * (a * 0.8 + float3(0.0, 0.33, 0.67)));
+        disc = float4(disc.xyz + glassy * wall, disc.w + wall);
+    }
+    return disc;
+}
+static float3 compact(texture2d<float> app, texture2d<float> cover, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
+                      float3 ink, float t, float r, float whole, float px, float printed, float across) {
+    float lay = ease(0.0, 0.34, r);
+    float yaw = (-1.22 * exp(-t * 2.3) * cos(t * 2.7) + 0.13 * sin(t * 1.5)) * (1.0 - lay);
+    float pitch = (1.02 * exp(-t * 2.0) + 0.11 * cos(t * 1.2)) * (1.0 - lay);
+    float run = 4.3 * r * r / (r + 0.13);
+    float zoom = exp(run) * mix(0.62, 1.0, 1.0 - exp(-t * 3.4));
+    float2 c = p + float2(0.30, -0.62) * exp(-t * 4.2);
+    float3 s = on_sheet(c, yaw, pitch);
+    float radius = 0.375 * zoom;
+    float2 q = s.xy / radius;
+    float spin = 2.6 * t + 3.4 * (1.0 - exp(-t * 2.6)) + 4.5 * r * r;
+    float2 lean = float2(yaw * 1.5 + mix(-1.7, 0.0, ease(0.05, 1.3, t)) + 1.4 * r, pitch * 1.5 - 0.3 * sin(t * 1.1));
+    float wide = 2.0 * radius * across;
+    float far = length(p);
+    float3 glow = ink;
+    if (printed > 0.5) { glow = cover.sample(smp, float2(0.5, 0.5), level(7.0)).rgb; glow = glow / max(max(glow.x, max(glow.y, glow.z)), 0.20); }
+    float3 color = glow * 0.30 * exp(-far * far * 4.5) * ease(0.0, 0.5, t);
+    float around = atan2(p.y, p.x + 0.00001);
+    float3 thrown = 0.5 + 0.5 * cos(6.2832 * (far * 2.6 - 0.12 * t + float3(0.0, 0.33, 0.67)) + lean.x * 2.0);
+    // Its shadow on the light behind it, so that it stands off from it.
+    color *= 1.0 - 0.45 * exp(-sq(max(length(s.xy / radius) - 0.94, 0.0) / 0.16)) * (1.0 - lay);
+    float4 disc = cd_face(cover, mark, q, yaw, pitch, spin, lean, ink, printed, wide);
+    color = color * (1.0 - disc.w) + disc.xyz;
+    float hole = 0.124 * radius;
+    float k = length(s.xy) / max(hole, 0.0001);
+    float still_ = 1.0 - ease(0.34, 1.0, whole);
+    float2 way = p / max(far, 0.001);
+    float wave = sin((k - 1.0) * 12.0) * exp(-abs(k - 1.0) * 3.0) * 0.030 * still_;
+    float3 seen = app_bent(app, page, (uv - 0.5) * 0.55 * still_ * pow(min(k, 1.0), 3.0) + way * wave * square, 0.0);
+    color = mix(color, seen * (1.0 - 0.5 * smoothstep(0.7, 1.0, k) * still_), smoothstep(1.0 + px / hole, 1.0 - px / hole, k) * ease(0.04, 0.26, r));
+    color += (thrown * 0.6 + 0.4) * exp(-abs(k - 1.0) * hole * 60.0) * 0.55 * ease(0.05, 0.25, r) * still_;
+    color = mix(color, app.sample(smp, page, level(0.0)).rgb, ease(0.84, 1.0, whole));
+    return color;
+}
+
+// u[0] = width, height, seconds shown, seconds leaving (negative until it leaves)
+// u[1] = style, has a cover, has the app's picture, how long leaving takes    u[2] = ink    u[3] = the phone's lean
+static float4 launch_scene(LaunchOut in, texture2d<float> app, texture2d<float> cover, texture2d<float> mark, constant float4 *u) {
+    float2 uv = in.uv;
+    float aspect = u[0].y / max(u[0].x, 1.0);
+    float px = 1.2 / max(u[0].x, 1.0);
+    float t = u[0].z;
+    float r = max(u[0].w, 0.0);
+    float style = u[1].x;
+    float whole = clamp(r / max(u[1].w, 0.01), 0.0, 1.0);
+    float3 ink = u[2].rgb;
+    float2 p = (uv - 0.5) * float2(1.0, aspect);
+    float far = length(p);
+    float2 square = float2(1.0, 1.0 / aspect);
+    float born = ease(0.0, 0.22, t);
+    float3 color = float3(0.0);
+    // How far into its landing the page is: it starts once the intro has opened up.
+    float opens = style > 5.5 ? 0.20 : style < 0.5 ? 0.34 : style < 1.5 ? 0.10 : style < 2.5 ? 0.30 : style < 3.5 ? 0.16 : style < 4.5 ? 0.30 : 0.16;
+    float landing = clamp((whole - opens) / (1.0 - opens), 0.0, 1.0);
+    // With motion reduced the page only fades in.
+    float2 page = land(uv, landing, u[2].w < 0.0 ? 0.0 : 1.0);
+    // Behind a cover and the plain logo it doesn't travel either: it settles from a touch larger as it fades in.
+    if (u[2].w >= 0.0 && ((style > 0.5 && style < 1.5) || (style > 4.5 && style < 5.5))) {
+        page = 0.5 + (uv - 0.5) * (1.0 - 0.045 * pow(1.0 - landing, 3.0));
+    }
+
+    if (style > 11.5) { return float4(clamp(compact(app, cover, mark, uv, page, p, square, ink, t, r, whole, px, u[1].y, u[0].x), 0.0, 1.0), 1.0); }
+    if (style > 10.5) { return float4(clamp(magnetic(app, mark, uv, page, p, square, ink, t, r, whole, px), 0.0, 1.0), 1.0); }
+    if (style > 9.5) { return float4(clamp(liquid_bars(app, mark, uv, page, p, square, u[2], t, r, whole, px), 0.0, 1.0), 1.0); }
+    if (style > 8.5) { return float4(clamp(melting(app, mark, uv, page, p, square, ink, t, r, whole, px), 0.0, 1.0), 1.0); }
+    if (style > 7.5) { return float4(clamp(prism(app, mark, uv, page, p, square, u[2], t, r, whole, px), 0.0, 1.0), 1.0); }
+    if (style > 6.5) { return float4(clamp(neon(app, mark, uv, page, p, square, ink, t, r, whole, px), 0.0, 1.0), 1.0); }
+
+    // MARK: Glass
+    if (style < 0.5) {
+        float gather = ease(0.0, 0.16, r) * (1.0 - ease(0.14, 0.30, r));
+        float grow = ease(0.10, 0.70, r);
+        float yaw = -0.62 + 0.62 * (1.0 - exp(-t * 1.7)) + 0.16 * sin(t * 1.1);
+        yaw *= 1.0 - grow;
+        float3 s = on_sheet(p, yaw, 0.16 * sin(t * 0.8 + 0.6) * (1.0 - grow));
+        float turn = (-0.16 * exp(-t * 2.0) + 0.05 * sin(t * 0.7)) * (1.0 - grow) + 0.5 * grow;
+        float2 q = float2(s.x * cos(turn) - s.y * sin(turn), s.x * sin(turn) + s.y * cos(turn));
+        float size = 0.40 * mix(0.90, 1.0, ease(0.0, 0.5, t)) * (1.0 - 0.07 * gather) * (1.0 + 5.2 * grow * grow);
+        float swell = 0.004 + 1.15 * pow(grow, 2.6);
+        float loose = 0.55 * exp(-t * 2.6) + 0.10 + 0.55 * gather + 0.9 * grow * (1.0 - grow) * 2.0;
+        float2 at = q / size;
+        at += loose * 0.055 * float2(sin(at.y * 7.0 + t * 4.2) + 0.5 * sin(at.y * 13.0 - t * 3.1),
+                                     cos(at.x * 6.0 - t * 3.7) + 0.5 * cos(at.x * 11.0 + t * 2.9));
+        float d = mark_at(mark, at) * size - swell;
+        float3 soft = mark_soft(mark, at, mix(0.036, 0.085, ease(0.0, 0.55, grow)));
+        float2 n = float2(soft.x, soft.y);
+        n /= max(length(n), mix(0.72, 1.0, ease(0.0, 0.4, grow)));
+        n = float2(n.x * cos(turn) + n.y * sin(turn), -n.x * sin(turn) + n.y * cos(turn));
+        float3 tone = four_inks(at * mix(1.0, 1.5, grow), u[2]);
+        // Lit by the softened field once it is big enough to see into; cut out by the exact one.
+        Glass g = glass(mix(d, min(soft.z * size - swell, 0.0), max(ease(0.02, 0.30, grow) * smoothstep(0.0, -0.02, d), smoothstep(-0.001, -0.009, d))), n, tone, mix(0.021, 0.20, grow), px * 1.3);
+        g.body = smoothstep(px * 1.3, -px * 1.3, d);
+        g.bend *= length(n) / max(length(n), 0.0001) * smoothstep(0.0, 1.0, length(n));
+        float line = threads(at, t + yaw * 5.0);
+        g.color += (tone * 0.9 + 0.35) * line * 0.60;
+        float clear = ease(0.12, 0.42, r);
+        float settle = 1.0 - ease(0.34, 0.96, whole);
+        float2 bend = (g.bend * 0.13 + 0.034 * float2(sin(p.y * 7.0 + t * 2.6) + 0.45 * sin(p.y * 15.0 - t * 2.0),
+                                                      cos(p.x * 8.0 - t * 2.3) + 0.45 * cos(p.x * 17.0 + t * 1.8))) * settle * settle;
+        float3 seen = app_bent(app, page, bend * square, 0.0) + tone * gleam(uv, landing) * 0.22;
+        float3 through = mix(g.color, seen * mix(tone * 0.9 + 0.25, float3(1.0), 1.0 - settle) + g.color * 0.42 * settle, clear);
+        float3 behind = app.sample(smp, page, level(0.0)).rgb * ease(0.26, 0.60, whole);
+        // Its light on the dark round it: close and bright, then wide and soft, breathing slowly.
+        float away = max(d, 0.0);
+        float breath = (0.88 + 0.12 * sin(t * 2.3)) * ease(0.05, 0.70, t) * (1.0 + 0.55 * gather);
+        float halo = (0.42 * exp(-away * 34.0) + 0.30 * exp(-away * 11.0) + 0.17 * exp(-away * 3.8)) * breath * mix(1.0, 0.55, grow) * settle;
+        float3 lit = tone * halo + (tone * 0.5 + 0.5) * exp(-away * 90.0) * 0.22 * breath * settle;
+        // And from inside the glass.
+        through += tone * (0.10 + 0.16 * gather) * breath * (1.0 - clear);
+        color = mix(1.0 - (1.0 - behind) * exp(-lit), through, g.body);
+        return float4(clamp(color, 0.0, 1.0) * born, 1.0);
+    }
+
+    // MARK: Last played
+    if (style < 1.5) {
+        float leave = 1.0 - pow(1.0 - clamp(whole / 0.80, 0.0, 1.0), 3.0);
+        // It leans with the phone. The light that crosses it keeps its own time.
+        float yaw = -0.24 * exp(-t * 0.9) + 0.09 * sin(t * 0.9 - 0.5) + 0.05 + u[3].x * (1.0 - leave);
+        float pitch = 0.07 * cos(t * 0.8) + u[3].y * (1.0 - leave);
+        float size = 0.292 * mix(0.965, 1.0, ease(0.0, 0.6, t)) * (1.0 + 0.018 * t / (1.0 + 0.3 * t)) * (1.0 + 0.16 * leave);
+        float3 s = on_sheet(p, yaw, pitch);
+        float2 q = s.xy / size;
+        float2 edge = abs(q) - (1.0 - 0.10);
+        float d = (length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0) - 0.10) * size;
+        // The cover's own colours, thrown on the dark behind it.
+        float2 g2 = p / 1.55 + 0.5;
+        float3 aura = cover.sample(smp, clamp(g2, 0.04, 0.96), level(5.5)).rgb;
+        aura = mix(float3(dot(aura, float3(0.299, 0.587, 0.114))), aura, 1.35);
+        float breath = 0.86 + 0.14 * sin(t * 2.1);
+        color = max(aura, 0.0) * exp(-far * far * 4.6) * 0.62 * breath * ease(0.0, 0.7, t);
+        color *= smoothstep(-0.09, 0.10, d) * 0.55 + 0.45;
+        // It leaves on a plain dissolve: a little nearer, a little out of focus, into its own colours.
+        float melt = ease(0.0, 0.62, whole);
+        float3 art = cover.sample(smp, clamp(q * 0.5 + 0.5, 0.0, 1.0), level(3.4 * melt * melt)).rgb;
+        // One band of light, crossing as the cover turns.
+        float sweep = (q.x + q.y * 0.55) - mix(-2.3, 2.6, ease(0.10, 1.25, t));
+        art += (0.20 * exp(-sweep * sweep * 9.0) + 0.10 * exp(-sq(sweep - 0.42) * 60.0)) * (0.5 + 0.5 * art);
+        float lip = smoothstep(-0.0065, -0.0010, d);
+        art += lip * (0.16 + 0.42 * max(-q.y, 0.0) * exp(-sq(q.x - 1.3 * sin(t * 1.2)) * 2.0));
+        float3 wash = max(aura, 0.0) * (0.30 + 0.34 * exp(-far * far * 1.6));
+        color = mix(color, art, smoothstep(px, -px, d));
+        color *= born;
+        float3 under = app_bent(app, page, float2(0.0), 2.6 * sq(1.0 - ease(0.0, 0.55, whole)));
+        color = mix(color, under, ease(0.02, 0.72, whole));
+        // Laid on as light, so it leaves without the page ever dimming.
+        color += wash * (1.0 - color) * ease(0.02, 0.24, whole) * (1.0 - ease(0.30, 1.0, whole));
+        return float4(clamp(color, 0.0, 1.0), 1.0);
+    }
+
+    // MARK: Vinyl
+    if (style < 2.5) {
+        float flat = 1.0 - exp(-t * 2.6);
+        float lay = ease(0.0, 0.40, r);
+        float yaw = (mix(-0.50, -0.10, flat) + 0.06 * sin(t * 1.4)) * (1.0 - lay);
+        float pitch = (mix(0.95, 0.34, flat) + 0.04 * cos(t * 1.1)) * (1.0 - lay);
+        float run = 4.25 * r * r / (r + 0.10) * mix(1.0, 0.86, ease(0.45, 1.1, r));
+        float zoom = exp(run) * mix(0.93, 1.0, ease(0.0, 0.8, t));
+        float3 s = on_sheet(p, yaw, pitch);
+        float2 q = s.xy / zoom;
+        float radius = 0.395;
+        float at = length(q);
+        float spin = 2.4 * t + 1.1 * (1.0 - exp(-t * 3.0)) + 2.6 * r * r;
+        float pxd = px / zoom;
+        float hole = 0.0128;
+        float label = 0.152;
+        // The ground, with a little of the room's light.
+        color = float3(0.050) * exp(-far * far * 5.0);
+        // Light lies across the grooves where it falls, whatever the record does.
+        float angle = atan2(q.y, q.x);
+        float fan = pow(abs(cos(angle + 0.42)), 26.0) + 0.45 * pow(abs(cos(angle - 1.02)), 60.0);
+        float fine = 0.5 + 0.5 * sin(at * 1150.0);
+        fine = mix(fine, 0.5, smoothstep(0.0012, 0.0035, pxd * 0.9));
+        float gaps = 0.0;
+        for (int i = 0; i < 6; i++) {
+            float ring = 0.192 + 0.034 * float(i);
+            gaps += exp(-sq((at - ring) / 0.0011));
+        }
+        float3 oil = 0.5 + 0.5 * cos(6.2832 * (at * 7.0 + float3(0.0, 0.33, 0.67)) + angle);
+        float3 disc = float3(0.020 + 0.013 * fine);
+        disc += fan * (0.24 + 0.22 * fine) * mix(float3(1.0), oil, 0.30);
+        disc *= 1.0 - 0.45 * clamp(gaps, 0.0, 1.0);
+        disc += 0.55 * smoothstep(radius - 0.0056, radius - 0.0010, at) * (0.38 + 0.75 * max(-sin(angle - 0.55), 0.0));
+        // The cover on the label, blurred along its turn once it is close.
+        float smear = min(2.6 * 2.0 * r * 0.030 + 0.012 * run, 0.42) * ease(0.18, 0.55, r);
+        float3 art = float3(0.0);
+        for (int i = 0; i < 14; i++) {
+            float w = (float(i) + fract(sin(dot(in.position.xy, float2(12.99, 78.23))) * 43758.5)) / 14.0 - 0.5;
+            float a = -(spin + w * smear);
+            float2 l = float2(q.x * cos(a) - q.y * sin(a), q.x * sin(a) + q.y * cos(a)) * (1.0 + w * smear * 0.5);
+            art += cover.sample(smp, clamp(l / (label * 2.0) + 0.5, 0.0, 1.0), level(3.0 * ease(0.45, 0.95, r))).rgb;
+        }
+        art /= 14.0;
+        disc = mix(disc, art * (0.94 + 0.35 * fan), smoothstep(pxd, -pxd, at - label));
+        disc *= 1.0 - 0.6 * exp(-sq((at - label) / 0.0016));
+        color = mix(color, disc, smoothstep(pxd, -pxd, at - radius));
+        // The hole: the app through a drop of glass with a bright lip.
+        float open = hole * zoom * (1.0 + 2.2 * ease(0.30, 1.05, r));
+        float k = far / max(open, 0.0001);
+        float still_ = 1.0 - ease(0.34, 1.0, whole);
+        float seenIn = ease(0.10, 0.34, r);
+        float lip = clamp(0.028 / max(open, 0.0001), 0.050, 0.20);
+        float bulge = 0.62 * still_ * pow(min(k, 1.0), 3.0);
+        float wave = sin((k - 1.0) * 13.0) * exp(-abs(k - 1.0) * 3.2) * 0.030 * still_;
+        float3 seen = app_bent(app, page, (uv - 0.5) * bulge + p / max(far, 0.001) * wave * square, 0.0);
+        float3 through = mix(float3(0.01), seen, seenIn);
+        through *= 1.0 - 0.62 * smoothstep(1.0 - lip * 5.0, 1.0 - lip, k) * still_;
+        // The lip is polished: it takes the cover's colour on each side, brightest along its middle.
+        float2 way = p / max(far, 0.0001);
+        float side = -(spin + 0.3);
+        float2 round = float2(way.x * cos(side) - way.y * sin(side), way.x * sin(side) + way.y * cos(side));
+        float3 metal = cover.sample(smp, 0.5 + round * 0.27, level(4.0)).rgb;
+        metal = clamp(metal / max(max(metal.r, max(metal.g, metal.b)), 0.12), 0.0, 1.0);
+        metal = mix(metal, float3(1.0), 0.22);
+        float across = (k - (1.0 - lip)) / lip;
+        float ring = smoothstep(-0.55, 0.05, across);
+        float shine = exp(-sq((across - 0.42) / 0.30));
+        float3 polished = metal * (0.34 + 0.66 * shine) + 0.30 * shine * (0.5 + 0.5 * dot(way, float2(-0.45, -0.89)));
+        through = mix(through, polished, ring * (0.20 + 0.80 * seenIn));
+        color += metal * exp(-max(far - open, 0.0) * 24.0) * seenIn * still_ * 0.34 * step(1.0, k);
+        through += metal * gleam(uv, landing) * 0.20 * (1.0 - ring);
+        color = mix(color, through, smoothstep(px, -px, far - open));
+        return float4(clamp(color, 0.0, 1.0) * born, 1.0);
+    }
+
+    // MARK: Waves
+    if (style < 3.5) {
+        float squeeze = exp(-sq((r - 0.09) / 0.07)) * step(0.001, r);
+        float run = max(whole - 0.07, 0.0) / 0.93;
+        float go = run * run * (3.0 + 2.0 * (1.0 - run)) / (1.0 + run * (2.0 - run) * 2.0);
+        go = mix(go, 1.0 - sq(1.0 - run), 0.55);
+        float disc = 0.166 * mix(0.90, 1.0, ease(0.0, 0.35, t)) * (1.0 - 0.055 * squeeze + 0.012 * sin(t * 3.2));
+        disc += 1.75 * pow(go, 1.22) + 0.9 * go * go * go;
+        float swing = 0.050 * ease(0.02, 0.24, go) * (1.0 - 0.35 * go);
+        float x = p.x;
+        float ripple = sin(x * 7.4 + t * 3.0) + 0.5 * sin(x * 14.0 - t * 2.3);
+        float ripple2 = sin(x * 6.6 - t * 2.7 + 1.3) + 0.5 * sin(x * 15.0 + t * 2.1);
+        // The logo's three strokes are the first gaps; they widen into one another and then part.
+        float size = 0.232 * disc / 0.166;
+        size = min(size, 2.6);
+        float across = mix(1.0, 0.16, ease(0.0, 0.16, go));
+        float2 at = float2(p.x * across, p.y + swing * ripple * 0.8 + 0.10 * disc * (1.0 - across) * cos(p.x * 3.2 / max(disc, 0.1) * 0.5)) / size;
+        float strokes = mark_at(mark, at) * size - 0.020 * ease(0.03, 0.30, go) - 0.30 * pow(ease(0.22, 0.62, go), 1.4);
+        float gap = 1.36 * pow(go, 1.45);
+        float band = max(-(p.y + gap + swing * ripple), p.y - gap - swing * ripple2) + 0.24 * (1.0 - ease(0.16, 0.50, go));
+        float opening = smin2(strokes, band, 0.02 + 0.06 * go);
+        float body = smoothstep(px, -px, far - disc);
+        float shade = clamp(0.5 - p.y / max(2.0 * min(disc, 1.1), 0.01), 0.0, 1.0);
+        float3 fill = ink * mix(0.66, 1.06, shade);
+        fill += (ink * 0.65 + 0.35) * exp(-max(opening, 0.0) * mix(90.0, 24.0, go)) * 0.62 * ease(0.02, 0.18, go);
+        float glow = 0.12 + 0.055 * sin(t * 3.2 - 0.6);
+        color = ink * exp(-max(far - disc, 0.0) * 7.0) * glow * 1.9 * ease(0.0, 0.5, t);
+        for (int i = 0; i < 1; i++) {
+            float beat = fract((t - 0.34) / 1.35 - 0.12 * float(i));
+            float ring = 0.166 + 0.42 * (1.0 - sq(1.0 - beat));
+            float w = 0.010 + 0.022 * beat;
+            color += ink * exp(-sq((far - ring) / w)) * pow(1.0 - beat, 2.2) * 0.62 * step(0.34, t) * (1.0 - ease(0.0, 0.3, go));
+        }
+        float push = exp(-max(-opening, 0.0) * 15.0) * (1.0 - ease(0.40, 0.95, go)) * 0.030;
+        float2 lean = float2(0.25 * sin(p.y * 20.0 + t * 4.0), -p.y / sqrt(p.y * p.y + 0.012)) * push;
+        float3 seen = app.sample(smp, page + lean * square, level(0.0)).rgb * ease(0.02, 0.10, go) + ink * gleam(uv, landing) * 0.12;
+        seen += (ink * 0.8 + 0.2) * exp(-max(-opening, 0.0) * 120.0) * 0.85 * ease(0.02, 0.2, go) * (1.0 - ease(0.75, 1.0, go));
+        seen += ink * exp(-max(-opening, 0.0) * 26.0) * 0.40 * ease(0.02, 0.2, go) * (1.0 - ease(0.75, 1.0, go));
+        fill = mix(fill, seen, smoothstep(px, -px, opening));
+        color = mix(color, fill, body);
+        return float4(clamp(color, 0.0, 1.0) * born, 1.0);
+    }
+
+    // MARK: Drops
+    if (style < 4.5) {
+        // They fall in on one another, run together into a single trembling drop, and it springs open as the logo.
+        float inward = clamp((t - 0.10) / 0.56, 0.0, 1.0);
+        float meet = inward * inward * (3.0 - 2.0 * inward);
+        float since = max(t - 0.60, 0.0);
+        float form = ease(0.70, 0.94, t) * (1.0 - ease(0.0, 0.26, r));
+        float go = ease(0.13, 0.90, whole);
+        float spread = pow(go, 1.55);
+        float2 from[4] = { float2(-0.27, -0.24), float2(0.29, -0.34), float2(0.27, 0.32), float2(-0.25, 0.40) };
+        float2 to[4] = { float2(-0.030, -0.092), float2(0.096, -0.010), float2(0.038, 0.096), float2(-0.098, 0.028) };
+        float2 out_[4] = { float2(-0.02, -0.62), float2(0.42, 0.04), float2(0.03, 0.66), float2(-0.42, 0.06) };
+        float3 inks[4] = { four_inks(float2(-0.10, -0.34), u[2]), four_inks(float2(0.40, -0.04), u[2]), four_inks(float2(0.14, 0.36), u[2]), four_inks(float2(-0.40, 0.12), u[2]) };
+        // The drop they make: it dips as the last one lands, then rings like jelly.
+        float ring = exp(-since * 5.5) * sin(since * 21.0) * step(0.0001, since);
+        float gather = ease(0.46, 0.68, t) * (1.0 - spread);
+        float2 jelly = float2(1.0 + 0.16 * ring, 1.0 - 0.16 * ring);
+        float2 b = float2(p.x / jelly.x, p.y / jelly.y);
+        float d = 10.0;
+        float2 pull = float2(0.0), dome = float2(0.0);
+        float3 tone = float3(0.0);
+        float sum = 0.0;
+        float k = mix(0.07, 0.17, meet) * (1.0 - spread) + 0.40 * spread;
+        for (int i = 0; i < 4; i++) {
+            float late = clamp((inward - 0.07 * float(i)) / (1.0 - 0.21), 0.0, 1.0);
+            float slow = late * late * (3.0 - 2.0 * late);
+            float speed = 6.0 * late * (1.0 - late);
+            float whirl = 1.25 * (1.0 - slow) + 0.10 * sin(t * 1.3);
+            float2 rest = to[i] * (1.0 - 0.62 * gather);
+            float2 c = mix(from[i], rest, slow);
+            float2 way = rest - from[i];
+            c = float2(c.x * cos(whirl) - c.y * sin(whirl), c.x * sin(whirl) + c.y * cos(whirl));
+            way = float2(way.x * cos(whirl) - way.y * sin(whirl), way.x * sin(whirl) + way.y * cos(whirl));
+            // Along its path, bending round with the turn.
+            way = normalize(way + 1.1 * (1.0 - slow) * float2(c.y, -c.x));
+            c += 0.006 * float2(sin(t * 3.0 + float(i) * 2.0), cos(t * 2.6 + float(i) * 1.7));
+            c += out_[i] * spread * 1.05;
+            float size = (i == 2 ? 0.064 : 0.078) * mix(0.10, 1.0, ease(0.02 * float(i), 0.26 + 0.03 * float(i), t)) * (1.0 + 0.16 * gather) + (0.95 - (i == 2 ? 0.16 : 0.0)) * pow(go, 1.7);
+            // Drawn out by its own speed, as thick a drop as before, with a tail that thins.
+            float2 l = b - c;
+            float along = dot(l, way), aside = dot(l, float2(-way.y, way.x));
+            float pulled = 1.0 + 0.34 * speed * (1.0 - spread);
+            float tail = 1.0 + 0.26 * speed * (0.5 - 0.5 * clamp(along / (size * pulled), -1.0, 1.0)) * (1.0 - spread);
+            float e = (length(float2(along / pulled, aside * sqrt(pulled) * tail)) - size) / max(sqrt(pulled) * tail * 0.75 + 0.25, 1.0);
+            e -= 0.0022 * sin(atan2(l.y, l.x + 0.00001) * 2.0 + t * 6.0 + float(i)) * (1.0 - form);
+            d = smin2(d, e, k);
+            // A smaller drop behind each, pulled along and swallowed.
+            float back = clamp(late * 1.18 - 0.20, 0.0, 1.0);
+            float follow = back * back * (3.0 - 2.0 * back);
+            float whirl2 = 1.25 * (1.0 - follow) + 0.10 * sin(t * 1.3) + 0.34 * (1.0 - follow);
+            float2 c2 = mix(from[i] * 1.22, rest, follow);
+            c2 = float2(c2.x * cos(whirl2) - c2.y * sin(whirl2), c2.x * sin(whirl2) + c2.y * cos(whirl2)) + out_[i] * spread * 1.05;
+            float small = size * (0.36 + 0.10 * hash2(float2(float(i), 2.0))) * (1.0 - spread);
+            e = smin2(e, length(b - c2) - small, 0.050 * (1.0 - spread) + 0.002);
+            float w = 1.0 / (0.0006 + pow(max(e + size, 0.0) / max(size, 0.02), 4.0));
+            tone += inks[i] * w;
+            pull += normalize(l + 0.00001) * w;
+            dome += l / size * w;
+            sum += w;
+        }
+        tone /= sum;
+        dome /= sum;
+        dome /= max(length(dome), 1.0);
+        float2 n = pull / max(length(pull), 0.0001);
+        // Out of the drop with a bounce: past its size, back under it, and still.
+        float after = max(t - 0.70, 0.0);
+        float bounce = 1.0 - 0.52 * exp(-after * 6.2) * cos(after * 15.0);
+        float size = 0.40 * mix(bounce, 1.0, ease(0.0, 0.2, r));
+        float2 lean = float2(1.0 + 0.07 * exp(-after * 5.0) * sin(after * 19.0), 1.0 - 0.07 * exp(-after * 5.0) * sin(after * 19.0));
+        float turn = 0.10 * sin(t * 0.9);
+        float3 s = on_sheet(p / lean, 0.20 * sin(t * 1.2), 0.0);
+        float2 at = float2(s.x * cos(turn) - s.y * sin(turn), s.x * sin(turn) + s.y * cos(turn)) / size;
+        // Its edges are still liquid as it lands.
+        at += 0.050 * exp(-after * 4.6) * float2(sin(at.y * 8.0 + t * 15.0), cos(at.x * 7.0 - t * 13.0));
+        float logo = mark_at(mark, at) * size - 0.004;
+        float3 ls = mark_soft(mark, at, 0.036);
+        float2 ln = ls.xy / max(length(ls.xy), 0.72);
+        // The two shapes run into one another instead of fading across.
+        float melt = 0.10 * form * (1.0 - form) * 4.0;
+        d = mix(d, logo, form) - melt * 0.22;
+        n = mix(n, ln, form);
+        float3 shade = mix(tone, four_inks(at, u[2]), form);
+        Glass g = glass(mix(d, min(ls.z * size - 0.004, 0.0), form * smoothstep(-0.001, -0.009, d)), n, shade, mix(mix(0.075, 0.30, spread), 0.021, form), px * 1.3);
+        g.body = smoothstep(px * 1.3, -px * 1.3, d);
+        g.color += (shade * 0.7 + 0.5) * threads(at, t) * 0.60 * form;
+        // Water: light gathered in moving lines in its depths, a crescent where it leaves, a small window
+        // of the room on top, and rings that run over it each time another drop goes in.
+        float wet = (1.0 - form) * (1.0 - ease(0.05, 0.40, go));
+        if (wet > 0.0) {
+            float deep = clamp(-d / 0.070, 0.0, 1.0);
+            float shock = sin(length(b) * 95.0 - t * 34.0) * exp(-length(b) * 9.0) * ease(0.34, 0.50, t) * exp(-max(t - 0.62, 0.0) * 6.0);
+            float2 sn = dome + 0.22 * ease(0.02, 0.07, length(b)) * shock * b / max(length(b), 0.02);
+            float caustic = threads(b * 3.1 + dome * 0.22 * length(dome), t * 1.9) * smoothstep(0.05, 0.75, deep);
+            float light = max(dot(sn, float2(-0.45, -0.89)), 0.0), leave_ = max(dot(sn, float2(0.45, 0.89)), 0.0);
+            g.color += wet * ((shade * 0.9 + 0.30) * caustic * 0.62
+                              + (shade * 0.8 + 0.25) * smoothstep(0.30, 0.85, leave_) * smoothstep(0.0, 0.25, deep) * 0.85
+                              + float3(0.95) * smoothstep(0.52, 0.66, light) * smoothstep(0.16, 0.30, deep) * smoothstep(0.62, 0.46, deep)
+                              + four_inks(dome * 0.42 + 0.10 * sin(t * 2.0), u[2]) * pow(1.0 - deep, 2.5) * 0.45);
+        }
+        float clear = ease(0.10, 0.45, go);
+        float settle = 1.0 - ease(0.46, 0.98, whole);
+        float2 slosh = 0.020 * settle * ease(0.1, 0.5, go) * float2(sin(p.y * 8.0 + t * 4.0), cos(p.x * 9.0 - t * 3.6));
+        float3 seen = app_bent(app, page, (g.bend * 0.18 * settle + slosh) * square, 0.0) + shade * gleam(uv, landing) * 0.2;
+        float3 stained = seen * mix(float3(1.0), shade * 1.05 + 0.22, settle) + g.color * 0.62 * settle;
+        color = shade * exp(-max(d, 0.0) * 13.0) * 0.17;
+        color = mix(color, mix(g.color, stained, clear), g.body);
+        color = mix(color, app.sample(smp, page, level(0.0)).rgb, ease(0.84, 1.0, whole));
+        return float4(clamp(color, 0.0, 1.0) * ease(0.0, 0.12, t), 1.0);
+    }
+
+    // MARK: Basic
+    float beat = 1.0 - 0.055 * ease(0.0, 0.12, r) * (1.0 - ease(0.12, 0.26, r));
+    float size = 0.30 * mix(0.92, 1.0, 1.0 - pow(1.0 - clamp(t / 0.45, 0.0, 1.0), 3.0)) * beat * (1.0 + 0.34 * sq(ease(0.08, 0.60, r)));
+    float d = mark_at(mark, p / size) * size;
+    color = float3(1.0) * smoothstep(px, -px, d) * ease(0.02, 0.24, t) * (1.0 - ease(0.14, 0.52, r));
+    float arrive = ease(0.0, 1.0, whole);
+    float3 under = app_bent(app, page, float2(0.0), 2.4 * (1.0 - ease(0.12, 0.62, whole)) * (1.0 - 0.3 * arrive));
+    color += under * ease(0.18, 1.0, whole);
+    return float4(clamp(color, 0.0, 1.0), 1.0);
+}
+
+fragment float4 launch_fragment(LaunchOut in [[stage_in]],
+                                texture2d<float> app [[texture(0)]],
+                                texture2d<float> cover [[texture(1)]],
+                                texture2d<float> mark [[texture(2)]],
+                                constant float4 *u [[buffer(0)]]) {
+    return launch_scene(in, app, cover, mark, u);
+}
+
+// MARK: Glass bubbles that breathe with the music
+// u[0] = width, height, time, beat    u[1] = strength, has a cover, dark, -    u[2..3] = eight bands, low to high
+fragment float4 bubble_fragment(LaunchOut in [[stage_in]],
+                                texture2d<float> cover [[texture(0)]],
+                                constant float4 *u [[buffer(0)]]) {
+    float2 uv = in.uv;
+    float aspect = u[0].y / max(u[0].x, 1.0);
+    float t = u[0].z;
+    float beat = u[0].w;
+    float2 p = (uv - 0.5) * float2(1.0, aspect);
+    float d = 10.0;
+    float2 pull = float2(0.0);
+    float3 tone = float3(0.0);
+    float sum = 0.0;
+    float loud = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float n = float(i);
+        float band = i < 4 ? u[2][i] : u[3][i - 4];
+        // The low notes are the big ones in the middle, the high ones small and out at the edges.
+        float ring = 0.10 + 0.058 * n;
+        float turn = n * 2.399 + t * (0.10 + 0.012 * n) * (i % 2 == 0 ? 1.0 : -1.0);
+        float2 c = float2(cos(turn) * ring, sin(turn) * ring * mix(1.0, aspect * 0.62, 0.8));
+        c += 0.03 * float2(sin(t * 0.61 + n * 1.9), cos(t * 0.53 + n * 2.7));
+        float size = mix(0.150, 0.055, n / 7.0) * (0.62 + 1.05 * band);
+        float a = atan2(p.y - c.y, p.x - c.x);
+        float e = length(p - c) - size * (1.0 + 0.055 * band * sin(a * 3.0 + t * 2.3 + n) + 0.030 * sin(a * 2.0 - t * 1.2 + n * 2.0));
+        d = smin2(d, e, 0.11);
+        float w = 1.0 / (0.002 + pow(max(e + size, 0.0) / size, 4.0));
+        float3 pastel = 0.62 + 0.38 * cos(6.2832 * (n * 0.137 + t * 0.018 + float3(0.02, 0.36, 0.64)));
+        float3 own = cover.sample(smp, clamp(c * 0.9 + 0.5, 0.05, 0.95), level(4.5)).rgb;
+        own = own / max(max(own.r, max(own.g, own.b)), 0.18);
+        float grey = dot(own, float3(0.299, 0.587, 0.114));
+        own = clamp(mix(float3(grey), own, 1.15 + 0.9 * beat), 0.0, 1.0);
+        tone += mix(pastel, own, 0.62 * u[1].y) * w;
+        pull += normalize(p - c + 0.00001) * w;
+        loud += band * w;
+        sum += w;
+    }
+    tone /= sum;
+    loud /= sum;
+    float2 n = pull / max(length(pull), 0.0001);
+    float px = 1.5 / max(u[0].x, 1.0);
+    float body = smoothstep(px, -px, d);
+    float depth = 0.070 + 0.03 * loud;
+    float in_ = max(-d, 0.0) / depth;
+    float slope = 1.0 - clamp(in_, 0.0, 1.0);
+    float rim = exp(-in_ * 5.0);
+    // The thin film on a bubble: colours that slide round the edge.
+    float3 film = 0.5 + 0.5 * cos(6.2832 * (atan2(n.y, n.x) * 0.32 + in_ * 0.55 - t * 0.07 + float3(0.0, 0.33, 0.67)));
+    float key = pow(max(dot(n, normalize(float2(-0.5, -0.86))), 0.0), 3.0);
+    float fill = sq(max(dot(n, normalize(float2(0.55, 0.83))), 0.0));
+    float3 inner = cover.sample(smp, clamp(uv - n * slope * slope * 0.16, 0.02, 0.98), level(3.5)).rgb * u[1].y;
+    float3 color = tone * (0.10 + 0.34 * slope * slope + 0.30 * loud) + inner * 0.22;
+    color += mix(tone, film, 0.55) * rim * 0.55;
+    color += (0.55 + 0.45 * film) * rim * (0.85 * key + 0.42 * fill);
+    float spark = exp(-sq((in_ - 0.30) / 0.10)) * key;
+    color += spark * 0.32;
+    float alpha = body * clamp(0.30 + 0.45 * slope * slope + 0.55 * rim, 0.0, 1.0);
+    float halo = exp(-max(d, 0.0) * 15.0) * (0.10 + 0.32 * beat) * (1.0 - body);
+    float3 out_ = color * body + tone * halo;
+    float strength = u[1].x;
+    return float4(clamp(out_, 0.0, 1.0) * strength, clamp(alpha + halo * 0.5, 0.0, 1.0) * strength);
+}

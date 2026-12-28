@@ -517,96 +517,57 @@ static float disc_line(float r, float at, float width) {
     return exp(-d * d);
 }
 
-// A compact disc from above, `wide` pixels across. print: 0 cover, 1 bare, 2 ink.
+// A compact disc from above, `wide` pixels across. print: 0 the picture, 1 the picture on bare metal, 2 ink.
+// The print is matt and clean; it is the metal round the middle that holds the light.
 static float4 disc_color(texture2d<float> first, sampler smp, float2 uv, float wide, float spin, float print, float2 lean, float3 inked) {
     float2 p = (uv - 0.5) * 2.03;
     float r = length(p);
-    if (r > 1.01) { return float4(0.0, 0.0, 0.0, 0.0); }
-    float px = 2.6 / max(wide, 1.0);
+    if (r > 1.02) { return float4(0.0, 0.0, 0.0, 0.0); }
+    float px = 2.4 / max(wide, 1.0);
     float2 outward = p / max(r, 0.001);
-    float2 along = float2(-outward.y, outward.x);
-    float3 view = normalize(float3(-p.x, -p.y, 3.1));
-
-    // Tracks closer together than the eye can see: each lamp comes back as a bright spoke, and to either side
-    // of straight back every colour leaves at an angle of its own.
-    float3 fans = float3(0.0, 0.0, 0.0);
-    float spokes = 0.0;
-    float gloss = 0.0;
-    for (int i = 0; i < 4; i++) {
-        float3 lamp = float3(-1.15, -1.75, 2.1);
-        float power = 1.0;
-        if (i == 1) { lamp = float3(1.75, 0.65, 1.9); power = 0.62; }
-        if (i == 2) { lamp = float3(-0.35, 2.3, 1.7); power = 0.50; }
-        if (i == 3) { lamp = float3(1.0, -2.6, 1.2); power = 0.34; }
-        float3 toward = normalize(float3(lamp.x + lean.x * 1.7 - p.x, lamp.y + lean.y * 1.7 - p.y, lamp.z));
-        float2 bend = float2(toward.x + view.x, toward.y + view.y);
-        float across = dot(outward, bend);
-        float with = dot(along, bend);
-        float narrow = exp(-with * with * 58.0);
-        float broad = exp(-with * with * 11.0);
-        float3 split = float3(0.0, 0.0, 0.0);
-        for (int m = 1; m < 5; m++) {
-            float nm = 1600.0 * abs(across) / float(m);
-            split += disc_spectrum((nm - 395.0) / 300.0) / (0.65 + 0.55 * float(m));
-        }
-        fans += split * (0.72 * narrow + 0.28 * broad) * power;
-        spokes += (0.75 * exp(-with * with * 150.0) + 0.25 * narrow) * power * exp(-across * across * 0.7);
-        gloss += exp(-dot(bend, bend) * 5.5) * power;
-    }
-
-    // The room in it: light above, dark below.
-    float room = 0.5 + 0.5 * sin(dot(p, float2(0.55, -0.95)) * 1.5 + lean.x * 1.8 - lean.y * 1.4);
-    float ring = floor(r * 210.0);
-    float grain = fract(sin(ring * 78.233) * 43758.5453) - 0.5;
-    float3 foil = float3(0.27, 0.275, 0.295) + float3(0.25, 0.25, 0.26) * room + grain * 0.022;
-    foil = foil * (0.80 + 0.35 * spokes) + fans * 0.60 + spokes * 0.40;
-
     float bare = print > 0.5 && print < 1.5 ? 1.0 : 0.0;
-    float turn = spin;
-    float2 q = float2(p.x * cos(turn) + p.y * sin(turn), -p.x * sin(turn) + p.y * cos(turn));
-    float3 ink = print > 1.5 ? inked : first.sample(smp, q * 0.5 + 0.5).xyz;
-    // Lacquer over the print: it shines, and a little of the foil's colour comes through.
-    // A window across the room, seen in the lacquer.
-    float2 pane = float2(p.x * 0.94 + p.y * 0.34, -p.x * 0.34 + p.y * 0.94) + float2(0.34, 0.50) - lean * 0.55;
-    pane += 0.05 * p * r;
-    float2 frame = abs(pane) - float2(0.25, 0.17);
-    float window = (1.0 - smoothstep(-0.012, 0.020, max(frame.x, frame.y))) * smoothstep(0.004, 0.016, abs(pane.x)) * smoothstep(0.004, 0.016, abs(pane.y));
-    float shine = 0.085 * window + 0.16 * spokes + 0.10 * gloss + 0.05 * room;
-    float3 printed = ink * (0.84 + 0.14 * room) + shine * float3(0.96, 0.98, 1.0) + fans * 0.15;
-    // The tracks under the print catch the light as fine rings.
-    printed *= 1.0 + grain * 0.10 * (0.4 + spokes);
 
-    // Hole, clear plastic, bare foil, print, clear edge.
-    float metalFrom = 0.232, printFrom = bare > 0.5 ? 0.972 : 0.392, printTo = 0.972;
-    float3 clear = float3(0.045, 0.048, 0.055) + 0.05 * room + 0.16 * spokes;
-    float lit = 0.22 + 0.9 * min(spokes, 1.0);
-    clear += lit * 0.75 * disc_line(r, 0.206, 0.0045);
-    clear += lit * 0.42 * disc_line(r, 0.182, 0.007);
-    clear += lit * 0.95 * disc_line(r, 0.134, 0.0035);
-    clear += fans * 0.05;
-    float3 color = mix(clear, foil, smoothstep(metalFrom - px, metalFrom + px, r));
-    // The identification band: a shade darker, with a fine line each side.
-    // Pressed into the metal: the catalogue number and its bar code.
-    float sharp = 1.0 - smoothstep(0.006, 0.020, px);
-    if (sharp > 0.0 && r > 0.284 && r < 0.340) {
-        float turned_ = atan2(q.y, q.x + 0.00001);
-        float bars = step(0.46, fract(sin(floor(turned_ * 74.0) * 12.9898) * 43758.5453)) * step(0.35, turned_) * step(turned_, 1.45) * step(0.292, r) * step(r, 0.326);
-        float2 cell = float2(floor(turned_ * 60.0), floor((r - 0.300) * 230.0));
-        float letters = step(0.42, fract(sin(dot(cell, float2(127.1, 311.7))) * 43758.5453)) * step(0.22, fract(turned_ * 15.0)) * step(-2.7, turned_) * step(turned_, -1.5) * step(0.300, r) * step(r, 0.322);
-        color *= 1.0 - 0.42 * sharp * max(bars, letters);
+    // One lamp comes back as two beams across from one another, with every colour in a narrow fan to each side.
+    float axis = lean.x * 0.95 + lean.y * 0.55 - 0.80;
+    float a = atan2(outward.y, outward.x + 0.00001) - axis;
+    float off = abs(a - 3.14159265 * floor(a / 3.14159265 + 0.5));
+    float beam = exp(-off * off * 15.0) + 0.42 * exp(-off * off * 3.6);
+    float3 fan = disc_spectrum((off - 0.90) / 0.34 + 0.5);
+
+    float2 q = float2(p.x * cos(spin) + p.y * sin(spin), -p.x * sin(spin) + p.y * cos(spin));
+    float3 ink = print > 1.5 ? inked : first.sample(smp, q * 0.5 + 0.5).xyz;
+
+    // Bare metal: a cool grey with fine turned lines in it.
+    float close = 1.0 - smoothstep(0.0022, 0.0050, px);
+    float lines = cos(r * 760.0) * close;
+    float3 metal = float3(0.545, 0.550, 0.625) * (1.0 + 0.045 * lines) + float3(0.52, 0.52, 0.47) * beam;
+    metal += (fan - 0.30 * (fan.x + fan.y + fan.z)) * (0.07 + 0.20 * smoothstep(0.19, bare > 0.5 ? 0.97 : 0.377, r));
+
+    // The print: a soft light across it, and hairline marks that glint where the lamp finds them.
+    float3 printed = ink * (0.95 + 0.10 * beam) + 0.030 * beam + fan * 0.018;
+    if (close > 0.0 && r > 0.19 && r < 0.97) {
+        float ring = floor(r * 120.0);
+        float one = fract(sin(ring * 78.233) * 43758.5453), two = fract(sin(ring * 39.425 + 4.1) * 24634.6345);
+        float round_ = fract(atan2(q.y, q.x + 0.00001) / 6.2831853 + one);
+        float reach = 0.012 + 0.050 * two;
+        float hair = smoothstep(0.0, 0.004, round_) * (1.0 - smoothstep(reach - 0.004, reach, round_));
+        float glint = hair * disc_line(fract(r * 120.0), 0.3 + 0.4 * two, 0.13) * exp(-off * off * 5.0) * close;
+        printed += 0.34 * glint;
+        metal += 0.30 * glint;
     }
-    float band = smoothstep(metalFrom, metalFrom + 0.006, r) * (1.0 - smoothstep(0.268, 0.274, r));
-    color *= 1.0 - 0.20 * band;
-    color = mix(color, printed, smoothstep(printFrom - px, printFrom + px, r) * (1.0 - smoothstep(printTo - px, printTo + px, r)));
-    color *= 1.0 - 0.30 * disc_line(r, printFrom, 0.004) * (1.0 - bare);
-    float rim = smoothstep(printTo - px, printTo + px, r);
-    float3 edge = float3(0.10, 0.105, 0.115) + 0.10 * room + lit * 0.62 * disc_line(r, 0.991, 0.006) + fans * 0.22 + 0.25 * spokes;
-    color = mix(color, edge, rim);
-    // The hub is a little lower than the rest.
-    color *= 1.0 - 0.22 * disc_line(r, 0.216, 0.012);
+    if (bare > 0.5) { printed = metal * ink; }
+
+    // Hole, dark hub, metal, print, clear edge.
+    float3 color = float3(0.050, 0.048, 0.050) + 0.055 * beam;
+    color += (0.24 + 0.50 * beam) * disc_line(r, 0.129, 0.0032 + px * 0.5);
+    color += (0.10 + 0.22 * beam) * disc_line(r, 0.187, 0.0030 + px * 0.5);
+    color = mix(color, metal, smoothstep(0.190 - px, 0.190 + px, r));
+    color = mix(color, printed, smoothstep(0.377 - px, 0.377 + px, r));
+    float3 edge = float3(0.075, 0.075, 0.080) + 0.10 * beam + (0.20 + 0.62 * beam) * disc_line(r, 0.994, 0.0035 + px * 0.5) + fan * 0.10;
+    color = mix(color, edge, smoothstep(0.974 - px, 0.974 + px, r));
+    color += (0.05 + 0.20 * beam) * disc_line(r, 0.974, 0.0020 + px * 0.5);
 
     float alpha = (1.0 - smoothstep(1.0 - px, 1.0 + px * 0.5, r)) * smoothstep(0.124 - px, 0.124 + px, r);
-    color = 1.0 - exp(-color * 1.55 - color * color * 0.55);
     return float4(saturate(color) * alpha, alpha);
 }
 // MARK: CD: it comes in edge on, turning, with the light running over it, and opens through its middle
@@ -616,7 +577,7 @@ static float4 cd_face(texture2d<float> cover, texture2d<float> mark, float2 q, f
     float side = printed > 0.5 ? 0.0 : 2.0;
     // The other side is all metal.
     if (cos(yaw) * cos(pitch) < 0.0) { side = 1.0; l.x = -l.x; }
-    float4 disc = disc_color(cover, smp, l / 2.03 + 0.5, wide * max(abs(cos(yaw) * cos(pitch)), 0.14), spin, side, lean, ink * 0.34);
+    float4 disc = disc_color(cover, smp, l / 2.03 + 0.5, wide * max(abs(cos(yaw) * cos(pitch)), 0.35), spin, side, lean, ink * 0.34);
     if (side > 1.5) {
         float2 m = float2(l.x * cos(spin) + l.y * sin(spin), -l.x * sin(spin) + l.y * cos(spin));
         float logo = mark_at(mark, (m - float2(0.0, -0.68)) / 0.42) * 0.42;
@@ -625,7 +586,7 @@ static float4 cd_face(texture2d<float> cover, texture2d<float> mark, float2 q, f
     // How thick it is, seen from the side: clear plastic that takes the light along its edge.
     float2 back = float2(sin(yaw), -sin(pitch)) * 0.034;
     float r = length(q);
-    if (r > 0.985) {
+    if (r > 0.985 && r < 1.06) {
         float nearest = clamp(-dot(q, back) / max(dot(back, back), 0.000001), 0.0, 1.0);
         float d = length(q + back * nearest) - 1.0;
         // Edge on, one pixel covers a lot of it.
@@ -649,7 +610,7 @@ static float3 compact(texture2d<float> app, texture2d<float> cover, texture2d<fl
     float radius = 0.375 * zoom;
     float2 q = s.xy / radius;
     float spin = 2.6 * t + 3.4 * (1.0 - exp(-t * 2.6)) + 4.5 * r * r;
-    float2 lean = float2(yaw * 1.5 + mix(-1.7, 0.0, ease(0.05, 1.3, t)) + 1.4 * r, pitch * 1.5 - 0.3 * sin(t * 1.1));
+    float2 lean = float2(yaw * 0.8 - 1.5 * exp(-t * 1.9) + 0.35 * t + 1.1 * r, pitch * 0.5);
     float wide = 2.0 * radius * across;
     float far = length(p);
     float3 glow = ink;

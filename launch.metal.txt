@@ -474,25 +474,31 @@ static float3 magnetic(texture2d<float> app, texture2d<float> mark, float2 uv, f
     float3 dust = float3(0.0);
     for (int i = 0; i < 12; i++) {
         float f = float(i);
-        float seed = hash2(float2(f, 1.3));
+        // What is only the layer's own costs next to nothing.
+        float seed = fract(f * 0.6180 + 0.21), other = fract(f * 0.7549 + 0.47), third = fract(f * 0.5698 + 0.83);
         float come = clamp((t - 0.03 - 0.22 * seed) / 0.72, 0.0, 1.0);
         float left = pow(1.0 - come, 2.6);
-        float away = pow(go, 1.25) * (0.7 + 2.6 * hash2(float2(f, 9.0)));
+        float away = pow(go, 1.25) * (0.7 + 2.6 * other);
         // Each layer is the logo seen through its own swirl, wound up at first and thrown wide at the end.
-        float wide = 1.0 + left * (1.6 + 3.2 * hash2(float2(f, 6.1))) + away * 2.2;
+        float wide = 1.0 + left * (1.6 + 3.2 * third) + away * 2.2;
         float spin = left * (1.5 + 1.6 * seed) * (i % 2 == 0 ? 1.0 : 0.6) - away * 0.35;
-        float2 q = p + (left * 0.16 + away * 0.10) * (float2(value_noise(p * 5.0 + f * 3.1 + t * 0.6), value_noise(p * 5.0 - f * 2.3 - t * 0.5)) - 0.5);
+        float2 q = p + (left * 0.16 + away * 0.10) * 0.34 * float2(sin(p.y * 9.0 + p.x * 4.0 + f * 3.1 + t * 0.6), sin(p.x * 8.0 - p.y * 5.0 - f * 2.3 - t * 0.5));
         q = float2(q.x * cos(spin) - q.y * sin(spin), q.x * sin(spin) + q.y * cos(spin)) / wide;
-        float2 grid = q * 88.0 + float2(hash2(float2(f, 11.0)), hash2(float2(f, 13.0))) * 40.0;
+        // Nothing of the logo near here in this layer: most of the screen stops at this.
+        if (mark_at(mark, q / size) * size > 0.022) { continue; }
+        float2 shift = float2(other, third) * 40.0;
+        float2 grid = q * 88.0 + shift;
         float2 cell = floor(grid);
-        float2 off = 0.58 * (float2(hash2(cell + f), hash2(cell - f * 2.0)) - 0.5);
-        float2 rest = (cell + 0.5 + off - float2(hash2(float2(f, 11.0)), hash2(float2(f, 13.0))) * 40.0) / 88.0;
+        float one = hash2(cell + f), two = hash2(cell - f * 2.0);
+        float2 off = 0.58 * (float2(one, two) - 0.5);
+        float2 rest = (cell + 0.5 + off - shift) / 88.0;
         float there = smoothstep(0.004, -0.006, mark_at(mark, rest / size) * size);
+        if (there <= 0.0) { continue; }
         float2 l = (fract(grid) - 0.5 - off) * wide;
-        float big = 0.15 + 0.13 * hash2(cell + 5.0);
+        float big = 0.15 + 0.13 * fract(one * 7.13);
         float z = dot(l, l) / (big * big);
-        float glint = 0.55 + 0.45 * sin(t * 9.0 + hash2(cell) * 40.0);
-        float3 shade = mix(ink, float3(1.0, 0.66, 0.56), pow(hash2(cell + 21.0), 3.0));
+        float glint = 0.55 + 0.45 * sin(t * 9.0 + two * 40.0);
+        float3 shade = mix(ink, float3(1.0, 0.66, 0.56), pow(fract(two * 9.71), 3.0));
         dust += shade * there * (exp(-z * 1.5) + 0.10 * exp(-z * 0.25)) * glint * mix(0.75, 1.0, come);
     }
     dust *= ease(0.0, 0.12, t) * (1.0 - ease(0.55, 1.0, whole));

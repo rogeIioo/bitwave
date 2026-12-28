@@ -77,10 +77,10 @@ To update, install the new version over the old one. Your settings stay.
 
 ## Build it yourself
 
-You need a Mac with a recent version of Xcode. The source of each build is a zip on a branch of its own; the newest is on [`build-53`](https://github.com/rogeIioo/bitwave/tree/build-53).
+You need a Mac with a recent version of Xcode. The source of each build is a zip on a branch of its own; the newest is on [`build-54`](https://github.com/rogeIioo/bitwave/tree/build-54).
 
 ```sh
-unzip Bitwave53-Xcode.zip
+unzip Bitwave54-Xcode.zip
 cd Bitwave
 zsh scripts/make-ipa.sh
 ```

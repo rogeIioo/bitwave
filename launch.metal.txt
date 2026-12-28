@@ -332,9 +332,12 @@ static float3 melting(texture2d<float> app, texture2d<float> mark, float2 uv, fl
                       float3 ink, float t, float r, float whole, float px) {
     float d = melt_field(mark, p, t, whole);
     float e = 0.013;
-    float2 n = float2(melt_field(mark, p + float2(e, 0.0), t, whole) - melt_field(mark, p - float2(e, 0.0), t, whole),
-                      melt_field(mark, p + float2(0.0, e), t, whole) - melt_field(mark, p - float2(0.0, e), t, whole)) / (2.0 * e);
-    n /= max(length(n), 0.80);
+    float2 n = float2(0.0);
+    if (d < px) {
+        n = float2(melt_field(mark, p + float2(e, 0.0), t, whole) - melt_field(mark, p - float2(e, 0.0), t, whole),
+                   melt_field(mark, p + float2(0.0, e), t, whole) - melt_field(mark, p - float2(0.0, e), t, whole)) / (2.0 * e);
+        n /= max(length(n), 0.80);
+    }
     float m = ease(0.42, 1.05, t), go = ease(0.0, 0.94, whole), hold = 1.0 - ease(0.45, 0.98, whole);
     float3 color = ink * (0.46 * exp(-max(d, 0.0) * 22.0) + 0.15 * exp(-max(d, 0.0) * 5.0)) * (1.0 - go);
     float in_ = clamp(-d / 0.032, 0.0, 1.0);
@@ -363,30 +366,34 @@ static float3 melting(texture2d<float> app, texture2d<float> mark, float2 uv, fl
 }
 
 // MARK: Equalizer: liquid bars in a line, running together into the logo without stopping
-// How loud a band is: neighbours move together, the low ones with the beat.
-static float loudness(float f, float t) {
-    float wave_ = calm_noise(float2(f * 0.62 + 20.0, t * 4.6)) * 0.62 + calm_noise(float2(f * 1.9 + 40.0, t * 8.5)) * 0.38;
-    float beat = exp(-fract(t * 2.3 + 0.35) * 3.6) * exp(-abs(f) * 0.42);
-    return clamp(0.12 + 0.86 * wave_ + 0.42 * beat, 0.0, 1.15);
-}
-static float bar_height(float f, float t) {
-    float amp = 1.0 - exp(-max(t - 0.018 * abs(f), 0.0) * 10.0) * cos(max(t - 0.018 * abs(f), 0.0) * 12.0);
-    return 0.024 + 0.205 * amp * (1.0 - 0.50 * sq(f / 6.0)) * loudness(f, t);
-}
-static float bars_field(texture2d<float> mark, float2 p, float t, float r, float whole) {
+// How high each bar and the peak above it stand is worked out once a frame, not here: u[4...10].
+static float bars_field(texture2d<float> mark, float2 p, float t, float whole, constant float4 *u) {
     float go = ease(0.0, 0.90, whole);
-    float set_ = ease(1.14, 1.28, t);
-    float since = max(t - 1.16, 0.0);
+    float set_ = ease(0.98, 1.24, t);
+    float since = max(t - 1.12, 0.0);
     float jelly = exp(-since * 6.0) * sin(since * 25.0);
-    float2 b = p / float2(1.0 + 0.20 * jelly, 1.0 - 0.20 * jelly);
+    float2 b = p / float2(1.0 + 0.16 * jelly, 1.0 - 0.16 * jelly);
     float d = 10.0;
     if (set_ < 1.0) {
+        float down = ease(0.52, 0.80, t);
         for (int i = 0; i < 13; i++) {
             float f = float(i) - 6.0;
-            float edge = abs(f) / 6.0;
-            float h = bar_height(f, t);
-            float q = ease(0.0, 1.0, clamp((t - 0.76 - 0.10 * edge) / 0.34, 0.0, 1.0));
-            float hh = mix(h, 0.10, ease(0.0, 0.35, q));
+            float h = u[4 + i / 4][i % 4];
+            float x = f * 0.0585;
+            float q = ease(0.0, 1.0, clamp((t - 0.62 - 0.07 * abs(f) / 6.0) / 0.44, 0.0, 1.0));
+            if (q < 0.30) {
+                int k = 13 + i;
+                float peak = mix(u[4 + k / 4][k % 4], h * 0.6, down);
+                d = smin2(d, round_box(b - float2(mix(x, f * 0.0282, q), -peak), float2(0.0170, 0.0052), 0.0050) + 0.03 * ease(0.02, 0.28, q), 0.006);
+            }
+            if (q <= 0.0) {
+                // Still a plain bar.
+                d = smin2(d, round_box(b - float2(x, 0.0), float2(0.0185, h + 0.026), 0.0185), 0.0015);
+                continue;
+            }
+            // It parts into three, and each part leans and stretches into the stroke of the logo it belongs to.
+            float hh = mix(h, 0.10, ease(0.0, 0.45, q));
+            float k = 0.0015 + 0.0385 * ease(0.0, 0.5, q);
             for (int j = 0; j < 3; j++) {
                 float lo = j == 0 ? -0.315 : j == 1 ? -0.375 : -0.435;
                 float hi = j == 0 ? 0.395 : j == 1 ? 0.425 : 0.435;
@@ -394,18 +401,12 @@ static float bars_field(texture2d<float> mark, float2 p, float t, float r, float
                 float thick = j == 0 ? 0.030 : j == 1 ? 0.036 : 0.043;
                 float tx = mix(lo, hi, (float(i) + 0.5) / 13.0);
                 float ty = mid - 0.62 * tx * tx + 0.03 * tx;
-                float2 c = float2(mix(f * 0.0585, tx * 0.44, q), mix((float(j) - 1.0) * hh * 0.6667, ty * 0.44, q));
-                float wide = mix(0.0185, (hi - lo) * 0.44 / 26.0 + 0.008, ease(0.35, 1.0, q));
-                float tall = mix(hh * 0.3334 + 0.026 * (1.0 - ease(0.0, 0.22, q)), thick * 0.44, q);
-                float2 l = b - c;
+                float2 l = b - float2(mix(x, tx * 0.44, q), mix((float(j) - 1.0) * hh * 0.6667, ty * 0.44, q));
+                float wide = mix(0.0185, (hi - lo) * 0.44 / 26.0 + 0.010, ease(0.10, 0.85, q));
+                float tall = mix(hh * 0.3334 + 0.026 * (1.0 - ease(0.0, 0.40, q)), thick * 0.40, q);
                 l.y -= (-1.24 * tx + 0.03) * q * l.x;
-                float e = round_box(l, float2(wide, tall), min(min(wide, tall), 0.0185));
-                d = smin2(d, e, 0.0015 + 0.0305 * ease(0.02, 0.4, q));
+                d = smin2(d, round_box(l, float2(wide, tall), min(min(wide, tall), 0.0185)), k);
             }
-            // The peak it reached a moment ago stays above it, and sinks back in.
-            float peak = max(bar_height(f, t), max(bar_height(f, t - 0.07) - 0.006, bar_height(f, t - 0.15) - 0.020)) + 0.020;
-            float2 cap = b - float2(f * 0.0585, -mix(peak, hh * 0.6, ease(0.0, 0.30, q)));
-            d = smin2(d, round_box(cap, float2(0.0170, 0.0052), 0.0050) + 0.030 * ease(0.15, 0.40, q) + 0.02 * (1.0 - ease(0.05, 0.22, t)), 0.006 + 0.020 * ease(0.0, 0.3, q));
         }
     }
     if (set_ > 0.0) {
@@ -416,12 +417,16 @@ static float bars_field(texture2d<float> mark, float2 p, float t, float r, float
     return d - 1.35 * pow(go, 2.0);
 }
 static float3 liquid_bars(texture2d<float> app, texture2d<float> mark, float2 uv, float2 page, float2 p, float2 square,
-                          float4 own, float t, float r, float whole, float px) {
-    float d = bars_field(mark, p, t, r, whole);
+                          float4 own, float t, float r, float whole, float px, constant float4 *u) {
+    float d = bars_field(mark, p, t, whole, u);
     float e = 0.009;
-    float2 n = float2(bars_field(mark, p + float2(e, 0.0), t, r, whole) - bars_field(mark, p - float2(e, 0.0), t, r, whole),
-                      bars_field(mark, p + float2(0.0, e), t, r, whole) - bars_field(mark, p - float2(0.0, e), t, r, whole)) / (2.0 * e);
-    n /= max(length(n), 0.72);
+    // The slope only matters inside the glass; the dark round it is most of the screen.
+    float2 n = float2(0.0);
+    if (d < px) {
+        n = float2(bars_field(mark, p + float2(e, 0.0), t, whole, u) - bars_field(mark, p - float2(e, 0.0), t, whole, u),
+                   bars_field(mark, p + float2(0.0, e), t, whole, u) - bars_field(mark, p - float2(0.0, e), t, whole, u)) / (2.0 * e);
+        n /= max(length(n), 0.72);
+    }
     float go = ease(0.0, 0.90, whole), hold = 1.0 - ease(0.42, 0.96, whole);
     // Colours that drift through the glass and round its edge, like oil on a bubble.
     float drift = p.x * 0.9 + 0.22 * sin(p.y * 7.0 + t * 1.6) + 0.12 * sin(p.x * 11.0 - t * 2.2) + t * 0.16;
@@ -429,11 +434,11 @@ static float3 liquid_bars(texture2d<float> app, texture2d<float> mark, float2 uv
     float3 film = fan_ink(drift + 0.35 + 0.22 * n.x + 0.16 * n.y, own);
     float3 color = tone * (0.30 * exp(-max(d, 0.0) * 24.0) + 0.17 * exp(-max(d, 0.0) * 5.5)) * ease(0.0, 0.2, t) * (1.0 - go);
     // What stands on a dark, polished floor is seen in it.
-    float bars = 1.0 - ease(0.78, 1.06, t);
+    float bars = 1.0 - ease(0.60, 0.90, t);
     float under = p.y - 0.262;
-    if (under > 0.0 && t < 1.35 && whole <= 0.0) {
-        float back = bars_field(mark, float2(p.x + 0.0030 * sin(p.y * 80.0 + t * 5.0) * (0.4 + under * 6.0), 0.524 - p.y), t, r, whole);
-        color += tone * (0.34 * smoothstep(0.012, -0.012, back) + 0.10 * exp(-max(back, 0.0) * 30.0)) * exp(-under * 8.0) * ease(0.0, 0.02, under) * (1.0 - ease(1.00, 1.32, t));
+    if (under > 0.0 && under < 0.36 && t < 1.05 && whole <= 0.0) {
+        float back = bars_field(mark, float2(p.x + 0.0030 * sin(p.y * 80.0 + t * 5.0) * (0.4 + under * 6.0), 0.524 - p.y), t, whole, u);
+        color += tone * (0.34 * smoothstep(0.012, -0.012, back) + 0.10 * exp(-max(back, 0.0) * 30.0)) * exp(-under * 8.0) * ease(0.0, 0.02, under) * (1.0 - ease(0.20, 0.36, under)) * (1.0 - ease(0.72, 1.05, t));
     }
     float in_ = clamp(-d / 0.024, 0.0, 1.0);
     float slope = 1.0 - in_, tilt = slope * slope;
@@ -445,7 +450,7 @@ static float3 liquid_bars(texture2d<float> app, texture2d<float> mark, float2 uv
     body *= mix(1.0, (0.62 + 0.85 * rise) * mix(0.50, 1.0, steps), bars);
     body += (tone * 0.6 + 0.4) * exp(-sq(across / 0.0050)) * (0.10 + 0.42 * rise * rise) * mix(0.4, 1.0, steps) * bars;
     // As the logo it keeps threads of the same light.
-    body += (film * 0.8 + 0.3) * threads(p / 0.44, t * 1.3) * 0.46 * ease(1.14, 1.38, t);
+    body += (film * 0.8 + 0.3) * threads(p / 0.44, t * 1.3) * 0.46 * ease(1.04, 1.30, t);
     float2 bend = -n * tilt * 0.080 * hold + 0.012 * hold * float2(sin(p.y * 12.0 + t * 4.0), cos(p.x * 11.0 - t * 3.6));
     float3 seen = app_bent(app, page, bend * square, 0.0) + tone * gleam(uv, ease(0.2, 1.0, whole)) * 0.16;
     body = mix(body, seen * mix(tone * 0.6 + 0.5, float3(1.0), ease(0.3, 0.9, whole)) + film * 0.14 * hold * slope, ease(0.03, 0.34, whole));
@@ -669,7 +674,7 @@ static float3 compact(texture2d<float> app, texture2d<float> cover, texture2d<fl
 }
 
 // u[0] = width, height, seconds shown, seconds leaving (negative until it leaves)
-// u[1] = style, has a cover, has the app's picture, how long leaving takes    u[2] = ink    u[3] = the phone's lean
+// u[1] = style, has a cover, has the app's picture, how long leaving takes    u[2] = ink    u[3] = the phone's lean    u[4...10] = the Equalizer's bars
 static float4 launch_scene(LaunchOut in, texture2d<float> app, texture2d<float> cover, texture2d<float> mark, constant float4 *u) {
     float2 uv = in.uv;
     float aspect = u[0].y / max(u[0].x, 1.0);
@@ -696,7 +701,7 @@ static float4 launch_scene(LaunchOut in, texture2d<float> app, texture2d<float> 
 
     if (style > 11.5) { return float4(clamp(compact(app, cover, mark, uv, page, p, square, ink, t, r, whole, px, u[1].y, u[0].x), 0.0, 1.0), 1.0); }
     if (style > 10.5) { return float4(clamp(magnetic(app, mark, uv, page, p, square, ink, t, r, whole, px), 0.0, 1.0), 1.0); }
-    if (style > 9.5) { return float4(clamp(liquid_bars(app, mark, uv, page, p, square, u[2], t, r, whole, px), 0.0, 1.0), 1.0); }
+    if (style > 9.5) { return float4(clamp(liquid_bars(app, mark, uv, page, p, square, u[2], t, r, whole, px, u), 0.0, 1.0), 1.0); }
     if (style > 8.5) { return float4(clamp(melting(app, mark, uv, page, p, square, ink, t, r, whole, px), 0.0, 1.0), 1.0); }
     if (style > 7.5) { return float4(clamp(prism(app, mark, uv, page, p, square, u[2], t, r, whole, px), 0.0, 1.0), 1.0); }
     if (style > 6.5) { return float4(clamp(neon(app, mark, uv, page, p, square, ink, t, r, whole, px), 0.0, 1.0), 1.0); }

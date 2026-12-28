@@ -90,3 +90,15 @@ jobs:
           name: build-log
           path: ${{ runner.temp }}/build.log
           retention-days: 7
+
+      # On this branch only: the IPA is already kept by now, so a failure here loses nothing.
+      - name: Check the stream finder
+        run: |
+          set -o pipefail
+          export DEVELOPER_DIR="$(xcode-select -p)"
+          cd "$PROJECT/BitChordKit"
+          swift test -j 3 --filter StreamResolutionTests 2>&1 | tee "$RUNNER_TEMP/kit.log" || {
+            grep -E "error:|Executed" "$RUNNER_TEMP/kit.log" | awk '!seen[$0]++' | head -9 | sed "s#$PROJECT/##;s/^/::error::/"
+            exit 1
+          }
+          grep -E "Executed" "$RUNNER_TEMP/kit.log" | tail -1 | sed "s/^/::notice::/"

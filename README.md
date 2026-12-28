@@ -7,7 +7,7 @@
 **A Liquid Glass music player for iPhone.**<br>
 Animated covers, word-by-word lyrics and a look you can change down to the last button.
 
-[![Beta 2](https://img.shields.io/badge/Beta_2-download-FA2E47?style=for-the-badge)](https://github.com/rogeIioo/bitwave/releases/tag/beta-2)
+[![Beta 3](https://img.shields.io/badge/Beta_3-download-FA2E47?style=for-the-badge)](https://github.com/rogeIioo/bitwave/releases/tag/beta-3)
 [![iOS](https://img.shields.io/badge/iOS-17_or_later-1C1C1E?style=for-the-badge&logo=apple&logoColor=white)](#install)
 [![License](https://img.shields.io/badge/license-GPL--3.0-8E44FF?style=for-the-badge)](LICENSE)
 
@@ -41,7 +41,7 @@ Animated covers, word-by-word lyrics and a look you can change down to the last 
 ### Player
 
 - Full-screen covers that melt into their own colours, with animated covers when an album has one
-- Word-by-word lyrics, with translation and romanization
+- Lyrics that light up by line or word by word, with translation and romanization
 - Vinyl, glass spectrum and moving backgrounds
 - Speed, pitch and reverb that a song can keep to itself
 - Track Info with tempo, key and a map of the song
@@ -51,13 +51,13 @@ Animated covers, word-by-word lyrics and a look you can change down to the last 
 
 - A Home you arrange yourself, with every change shown live in Settings
 - Search that opens on categories and finds results as you type
-- Album pages in their cover's colour, with more by the artist underneath
+- Album pages in their cover's colour, with a CD you can take out and spin
 - Recommended songs at the bottom of your playlists
 - Downloads, local files and on-device playlists
 
 ### Make it yours
 
-- Launch animations: Glass, Last played, Vinyl, Waves, Drops and Basic
+- Launch animations: Glass, Waves, Neon, Melt, Drops, Prism, Magnetic, Equalizer, Last played, Vinyl, CD and Basic
 - App icons, including one in Liquid Glass
 - A tab bar you put together yourself, with playback controls and Create Playlist
 - Your own fonts and colours, and themes you can export and share
@@ -67,9 +67,9 @@ Liquid Glass needs iOS 26 or later. Earlier versions get a frosted look in its p
 
 ## Install
 
-**[Bitwave Beta 2](https://github.com/rogeIioo/bitwave/releases/tag/beta-2) is out.** Known issues are listed on its page.
+**[Bitwave Beta 3](https://github.com/rogeIioo/bitwave/releases/tag/beta-3) is out.** Known issues are listed on its page.
 
-1. Download the `.ipa` from the [release page](https://github.com/rogeIioo/bitwave/releases/tag/beta-2) on your iPhone.
+1. Download the `.ipa` from the [release page](https://github.com/rogeIioo/bitwave/releases/tag/beta-3) on your iPhone.
 2. Open it in a sideloading app such as AltStore, SideStore or Feather.
 3. Sign it with your own Apple ID or certificate, and install.
 
@@ -77,10 +77,10 @@ To update, install the new version over the old one. Your settings stay.
 
 ## Build it yourself
 
-You need a Mac with a recent version of Xcode. The source of each build is a zip on a branch of its own; the newest is on [`build-50`](https://github.com/rogeIioo/bitwave/tree/build-50).
+You need a Mac with a recent version of Xcode. The source of each build is a zip on a branch of its own; the newest is on [`build-53`](https://github.com/rogeIioo/bitwave/tree/build-53).
 
 ```sh
-unzip Bitwave50-Xcode.zip
+unzip Bitwave53-Xcode.zip
 cd Bitwave
 zsh scripts/make-ipa.sh
 ```
